@@ -126,7 +126,7 @@
         <button id="stopBtn" onclick="stopScan()" class="btn-stop" disabled>
           停止扫描
         </button>
-        <button id="clearBtn" onclick="logger.clear()">清空日志</button>
+        <button id="clearBtn" onclick="Logmsg.clear()">清空日志</button>
       </div>
 
       <h4>实时日志</h4>
@@ -168,9 +168,9 @@
           // 删除字符串末尾的 \n
           const cleanLine = msg.replace(/\n$/, "");
           if (
-            cleanLine.includes("\r") ||
-            (this.logBuffer.length > 0 &&
-              this.logBuffer[this.logBuffer.length - 1].includes("\r"))
+            cleanLine.includes("\r") &&
+            this.logBuffer.length > 0 &&
+            this.logBuffer[this.logBuffer.length - 1].includes("\r")
           ) {
             this.updateLastLine(cleanLine);
           } else {
