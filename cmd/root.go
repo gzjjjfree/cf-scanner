@@ -162,6 +162,11 @@ var rootCmd = &cobra.Command{
 		// 进行测速
 		finalSorted := scanner.RunDeepTest(ctx, scanner.Conf.FinalCount, scanner.Conf.SniDomain, scanner.Conf.MinSpeed, finalResults, BridgeLogger)
 
+		fmt.Println("\n✅ 优选后的 IP:")
+		for i := 0; i < len(finalSorted); i++ {
+			fmt.Printf("排名 %d: [%s], 延迟: %v  速度: %.2f MB/s\n", i+1, finalSorted[i].IP, finalSorted[i].Latency, finalSorted[i].DownloadMBs)
+		}
+
 		// 假设结果已经存储在 finalSorted 切片中
 		if len(finalSorted) > 0 {
 			// 只有当搜到的 IP 数量大于 0 时，才覆盖旧的 result.json
@@ -172,17 +177,12 @@ var rootCmd = &cobra.Command{
 				if err != nil {
 					fmt.Printf("保存文件失败: %v\n", err)
 				} else {
-					fmt.Printf("结果已追加至: %s\n", scanner.Conf.JsonPath)
+					fmt.Printf("\n结果已追加至: %s\n", scanner.Conf.JsonPath)
 				}
 			}
 			fmt.Printf("\n结果已保存至 %s.csv 和 %s.json\n", scanner.Conf.OutPrefix, scanner.Conf.OutPrefix)
 		} else {
-			fmt.Println("\n本次未搜到优质 IP，保留旧的配置文件。")
-		}
-
-		fmt.Println("\n✅ 优选后的 IP:")
-		for i := 0; i < len(finalSorted); i++ {
-			fmt.Printf("排名 %d: [%s], 延迟: %v  速度: %.2f MB/s\n", i+1, finalSorted[i].IP, finalSorted[i].Latency, finalSorted[i].DownloadMBs)
+			fmt.Println("\n本次未搜到优质 IP，保留旧的配置文件。\n")
 		}
 
 		fmt.Println("\n✅ 最终优选建议:")
