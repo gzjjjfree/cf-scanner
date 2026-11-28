@@ -144,6 +144,7 @@ func TestSpeed(parentCtx context.Context, ip string, domain string, timeout time
 
 	// 设置一个标记，用于判断是否已经成功接收到首字节
 	firstByteReceived := make(chan struct{})
+	firstByteClosed := false
 
 	// 启动定时器监控首字节
 	go func() {
@@ -181,6 +182,7 @@ func TestSpeed(parentCtx context.Context, ip string, domain string, timeout time
 	// 记录真正开始下载的时间（排除握手时间）
 	var downloadStart time.Time
 	firstByte := true
+	downloadStarted := false
 
 	defer bar.Close()
 	// 读取内容并计算字节数
@@ -193,9 +195,15 @@ func TestSpeed(parentCtx context.Context, ip string, domain string, timeout time
 		default:
 		}
 		n, readErr := resp.Body.Read(buffer)
-		if firstByte && n > 0 {
-			close(firstByteReceived)   // 核心：通知上面的协程，我们拿到数据了！
-			downloadStart = time.Now() // 记录收到第一个字节的时间
+		if firstByte {
+			if !firstByteClosed {
+				close(firstByteReceived) // 核心：通知上面的协程，我们拿到数据了！
+				firstByteClosed = true
+			}
+			if n > 0 && !downloadStarted {
+				downloadStart = time.Now() // 记录收到第一个字节的时间
+				downloadStarted = true
+			}
 			firstByte = false
 		}
 
@@ -217,6 +225,10 @@ func TestSpeed(parentCtx context.Context, ip string, domain string, timeout time
 
 	bar.Finish()
 	// 使用真正下载所耗费的时间来计算，这样结果最准
+	if !downloadStarted {
+		// 没有收到任何字节，无法计算速度
+		return 0, fmt.Errorf("测速数据不足")
+	}
 	actualDuration := time.Since(downloadStart).Seconds()
 	l.WriteLog(fmt.Sprintf("下载耗费时间: %.2f 秒 ", actualDuration))
 	if actualDuration <= 0 || downloadedBytes == 0 {

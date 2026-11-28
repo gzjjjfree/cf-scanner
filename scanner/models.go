@@ -179,9 +179,16 @@ func (c *ScanConfig) CheckWSConnections(domain string, okPath string, resultPath
 
 	// 4. (可选) 将结果保存到新文件，防止下次重复检测
 	if len(validIPs) > 0 {
-		outputData, _ := json.MarshalIndent(validIPs, "", "    ")
-		os.WriteFile("ws_verified_results.json", outputData, 0644)
-		fmt.Printf("检测完成，已将 %d 个可用 IP 保存至 ws_verified_results.json\n", len(validIPs))
+		outputData, err := json.MarshalIndent(validIPs, "", "    ")
+		if err != nil {
+			fmt.Printf("序列化可用 IP 失败: %v\n", err)
+		} else {
+			if err := os.WriteFile("ws_verified_results.json", outputData, 0644); err != nil {
+				fmt.Printf("保存可用 IP 失败: %v\n", err)
+			} else {
+				fmt.Printf("检测完成，已将 %d 个可用 IP 保存至 ws_verified_results.json\n", len(validIPs))
+			}
+		}
 	}
 
 	c.SaveNotWork(invalidIPs)
@@ -197,7 +204,10 @@ func (c *ScanConfig) SaveNotWork(invalidIPs []IPAddr) {
 
 		// 1. 尝试读取现有的黑名单
 		if data, err := os.ReadFile(blacklistPath); err == nil {
-			json.Unmarshal(data, &currentBlacklist)
+			if err := json.Unmarshal(data, &currentBlacklist); err != nil {
+				fmt.Printf("解析黑名单 %s 失败: %v\n", blacklistPath, err)
+				currentBlacklist = nil
+			}
 		}
 
 		// 2. 合并新失效的 IP 并去重
@@ -216,8 +226,12 @@ func (c *ScanConfig) SaveNotWork(invalidIPs []IPAddr) {
 		}
 
 		// 4. 重新写回文件
-		outputData, _ := json.MarshalIndent(updatedBlacklist, "", "    ")
-		err := os.WriteFile(blacklistPath, outputData, 0644)
+		outputData, err := json.MarshalIndent(updatedBlacklist, "", "    ")
+		if err != nil {
+			fmt.Printf("序列化黑名单失败: %v\n", err)
+			return
+		}
+		err = os.WriteFile(blacklistPath, outputData, 0644)
 
 		if err == nil {
 			fmt.Printf("已将 %d 个失效 IP 追加至 %s (总计 %d 个黑名单)\n",

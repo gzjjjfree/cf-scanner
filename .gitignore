@@ -7,5 +7,6 @@ okresult*
 notwork.json
 ip.txt
 *.log
-* text=auto eol=lf
+
 *.exe
+node_modules
