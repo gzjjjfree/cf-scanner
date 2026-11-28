@@ -52,14 +52,28 @@ func SaveToCSV(filename string, data []scanner.FinalResult) {
 
 // saveToJSON 仅保存地址列表
 func SaveToJSON(filename string, data []scanner.FinalResult) {
-	file, _ := os.Create(filename)
+	// 1. 提取目录路径并创建 (例如 "result/result.json")
+	dir := filepath.Dir(filename)
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		log.Println("创建目录失败:", err)
+		return
+	}
+
+	// 2. 创建文件
+	file, err := os.Create(filename)
+	if err != nil {
+		log.Println("创建文件失败:", err)
+		return
+	}
 	defer file.Close()
 
 	// 只需要 JSON 里显示 address 字段，
 	// FinalResult 里的其他字段在定义时加了 omitempty，且没有赋值时就会被隐藏
 	encoder := json.NewEncoder(file)
 	encoder.SetIndent("", "    ")
-	encoder.Encode(data)
+	if err := encoder.Encode(data); err != nil {
+		log.Println("写入 JSON 失败:", err)
+	}
 }
 
 // 追加保存到指定 JSON 文件
@@ -71,9 +85,9 @@ func AppendToJSONFile(path string, newResults []scanner.FinalResult) error {
 	if err == nil && len(fileData) > 0 {
 		// 如果文件存在且不为空，解析现有内容
 		if err := json.Unmarshal(fileData, &existingData); err != nil {
-			// 如果解析失败，说明原文件可能不是合法的 JSON 数组，记录警告
-			fmt.Printf("警告: 原文件格式不兼容，将创建新数组: %v\n", err)
-			existingData = []map[string]interface{}{}
+			// 如果解析失败，说明原文件可能不是合法的 JSON 数组，记录警告并返回错误
+			fmt.Printf("警告: 原文件格式不兼容: %v\n", err)
+			return fmt.Errorf("解析现有 JSON 文件失败: %v", err)
 		}
 	}
 

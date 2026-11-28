@@ -95,21 +95,22 @@ func RunScanPool(ctx context.Context, ipGroups [][]string, workerCount int, doma
 		}
 	}()
 
-	// 收集结果
-	var finalResults []FinalResult
-	done := make(chan struct{})
+	// 收集结果：后台 goroutine 独立填充 finalResults，
+	// 通过 channel 返回结果，避免共享变量竞态
+	resultsCh := make(chan []FinalResult, 1)
 	go func() {
+		var finalResults []FinalResult
 		for r := range resultsChan {
 			finalResults = append(finalResults, r)
 		}
-		close(done)
+		resultsCh <- finalResults
 	}()
 
 	wg.Wait()
 	// 停止旋转图标
 	//fmt.Print("\r") // 结束后清除掉那个图标
 	close(resultsChan)
-	<-done // 等待结果切片填充完毕
+	finalResults := <-resultsCh // 等待结果切片填充完毕
 
 	// 按延迟排序
 	sort.Slice(finalResults, func(i, j int) bool {
@@ -201,7 +202,7 @@ func (c *ScanConfig) checkWSAvailability(ip string, host string) bool {
 	dialer := websocket.Dialer{
 		TLSClientConfig: &tls.Config{ServerName: u.Host},
 		NetDial: func(network, addr string) (net.Conn, error) {
-			return net.DialTimeout(network, ip+":443", 5*time.Second)
+			return net.DialTimeout(network, ip+":443", 10*time.Second)
 		},
 	}
 
@@ -209,6 +210,7 @@ func (c *ScanConfig) checkWSAvailability(ip string, host string) bool {
 	// fmt.Println("ws: " + c.Wsconnet)
 	_, resp, err := dialer.Dial("wss://"+u.Host+c.Wsconnet, nil)
 	if err != nil {
+		fmt.Println("response: ", resp)
 		if resp != nil && resp.StatusCode == 403 {
 			// 明确捕获 403，说明此 IP 对当前 Host 封锁了 WS
 			return false

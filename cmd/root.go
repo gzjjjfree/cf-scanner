@@ -81,8 +81,6 @@ var rootCmd = &cobra.Command{
 			if err == nil {
 				fmt.Println(utils.DownloadMsg)
 			}
-			scanner.CancelScan()
-			<-keyDone // 阻塞等待，直到 keyboard.Close() 执行完毕
 			return
 		}
 
@@ -133,6 +131,14 @@ var rootCmd = &cobra.Command{
 
 		// 扫描延迟
 		finalResults := scanner.RunScanPool(ctx, ipGroups, scanner.Conf.NThreads, scanner.Conf.SniDomain, scanner.Conf.MinLatency, actualTaskCount, BridgeLogger)
+
+		if len(finalResults) == 0 {
+			fmt.Println("\n❌ 提示：没有任何 IP 通过第一阶段连通性/延迟测试！")
+			fmt.Println("👉 如果您在移动网络下使用自定义域名（如 -d 域名），通常由以下原因导致：")
+			fmt.Println("1. 移动网络运营商封锁或限制了直接对境外 Cloudflare Anycast IP 443 端口的 TCP 探测。")
+			fmt.Println("2. 自定义域名（如 www.gzbao.top）未托管在 Cloudflare 并在后台开启 CDN 代理（橙色小云朵），导致 TLS 握手拒绝。")
+			fmt.Println("建议：请尝试在 Wi-Fi 环境下测试，或确保自定义域名已正确接入 Cloudflare，或使用 VPN/代理工具辅助。")
+		}
 
 		// 输出前 outCount 名
 		//fmt.Printf("\n--- 优选结果 Top %v 最后结果 %v---\n", scanner.Conf.FinalCount*2, len(finalResults))

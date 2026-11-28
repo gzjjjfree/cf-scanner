@@ -82,7 +82,7 @@ func ParseIP(ctx context.Context, ipFile string, testCount int, l Logger) ([][]s
 	}
 
 	// 每段分别取样
-	ipGroups := make([][]string, 1)	
+	var ipGroups [][]string
 
 	for _, cidr := range cidrList {
 		ips, _ := ParseCIDR(cidr)
@@ -102,11 +102,14 @@ func ParseIP(ctx context.Context, ipFile string, testCount int, l Logger) ([][]s
 
 		if isJSONInput {
 			// json 文件全部 ip 读入groups[0]
+			if len(ipGroups) == 0 {
+				ipGroups = [][]string{{}}
+			}
 			ipGroups[0] = append(ipGroups[0], filteredIps...)
 			// l.WriteLog(fmt.Sprintf("JSON 输入: IP 段 [%v] 过滤后剩余 %v 个 IP (已剔除黑名单)\n", cidr, len(filteredIps)))
 		} else {
 			// 每个 ip 段分别取样
-			groups := pickSamples(ips, testCount)
+			groups := pickSamples(filteredIps, testCount)
 			l.WriteLog(fmt.Sprintf("IP 段 [%v] 随机抽样数为: %v (已剔除黑名单)\n", cidr, len(groups)))
 			// 二维切片 ipGroups 的每个切片都是一个 ip 段取样的结果
 			ipGroups = append(ipGroups, groups)
@@ -229,13 +232,16 @@ func pickSamples(ips []string, testCount int) []string {
 	var currentStep int
 
 	totalIPs := len(ips)
-	if totalIPs <= targetCount {
+	if totalIPs <= targetCount || targetCount <= 0 {
 		// 如果 IP 总数还没到希望最终测试的数量，没必要抽样，直接全测
 		currentStep = 1
 	} else {
 		// 自动计算步长：总数 / 目标数
 		// 例如：500,000 / 200 = 2500 (步长)
 		currentStep = totalIPs / targetCount
+		if currentStep < 1 {
+			currentStep = 1
+		}
 	}
 
 	var sampled []string
@@ -248,6 +254,9 @@ func pickSamples(ips []string, testCount int) []string {
 		}
 
 		// 在 [i, end) 区间内随机选一个索引
+		if end <= i {
+			continue
+		}
 		randomIndex := i + rand.Intn(end-i)
 		sampled = append(sampled, ips[randomIndex])
 	}
