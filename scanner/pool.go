@@ -202,20 +202,21 @@ func (c *ScanConfig) checkWSAvailability(ip string, host string) bool {
 	dialer := websocket.Dialer{
 		TLSClientConfig: &tls.Config{ServerName: u.Host},
 		NetDial: func(network, addr string) (net.Conn, error) {
-			return net.DialTimeout(network, ip+":443", 10*time.Second)
+			return net.DialTimeout(network, ip+":443", 3*time.Second)
 		},
 	}
 
-	// 尝试建立连接
-	// fmt.Println("ws: " + c.Wsconnet)
-	_, resp, err := dialer.Dial("wss://"+u.Host+c.Wsconnet, nil)
+	// 尝试建立连接：接收 conn 和 resp
+	conn, resp, err := dialer.Dial("wss://"+u.Host+c.Wsconnet, nil)
 	if err != nil {
-		fmt.Println("response: ", resp)
-		if resp != nil && resp.StatusCode == 403 {
-			// 明确捕获 403，说明此 IP 对当前 Host 封锁了 WS
-			return false
+		// 1. 当 err != nil 且有 HTTP 响应（如 403/502 等）时，必须关闭 Body 释放连接资源
+		if resp != nil && resp.Body != nil {
+			resp.Body.Close()
 		}
 		return false
 	}
+
+	// 2. 当连接成功（err == nil）时，因为这只是检测，必须立即关闭 conn，防止连接泄漏！
+	conn.Close()
 	return true
 }
