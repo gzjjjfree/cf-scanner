@@ -205,7 +205,9 @@ func Execute() {
 func init() {
 	// 1. 扫描与连接设置
 	rootCmd.Flags().StringVarP(&scanner.Conf.FilePath, "file", "f", "ip.txt", "包含 IP 段的文件路径")
-	rootCmd.Flags().StringVarP(&scanner.Conf.SniDomain, "domain", "d", "speed.cloudflare.com/__down?bytes=100000000", "SNI 域名或测速下载链接")
+	rootCmd.Flags().StringVarP(&scanner.Conf.SniDomain, "domain", "d", "speed.cloudflare.com/__down?bytes=100000000", `SNI 域名或测速下载链接
+	在你的服务器网站上创建一个 100MB 的文件，并使用该文件的 URL 作为测速链接，确保域名已接入 Cloudflare 并开启 CDN 代理。
+	生成命令: dd if=/dev/zero of=speedtest.zip bs=1M count=100。参数: -d 你的域名/speedtest.zip`)
 	rootCmd.Flags().IntVarP(&scanner.Conf.NThreads, "threads", "n", 100, "并发协程数")
 	rootCmd.Flags().IntVarP(&scanner.Conf.TestNum, "test-num", "t", 500, "每个 IP 段抽样测试的 IP 数量")
 
