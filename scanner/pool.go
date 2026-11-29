@@ -213,6 +213,9 @@ func (c *ScanConfig) checkWSAvailability(ip string, host string) bool {
 		if resp != nil && resp.Body != nil {
 			resp.Body.Close()
 		}
+		if conn != nil {
+			conn.Close()
+		}
 		return false
 	}
 
