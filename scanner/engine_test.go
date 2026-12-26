@@ -35,7 +35,7 @@ var testTLSCert tls.Certificate
 
 // TestMain 生成自签测试证书并设置 SSL_CERT_FILE。
 //
-// ScanIP/TestSpeed/checkWSAvailability 内部构造的 tls.Config 均不设置 RootCAs
+// scanIPWithSNI/testSpeed/checkWSAvailability 内部构造的 tls.Config 均不设置 RootCAs
 // （刻意不跳过证书校验），握手时走 x509.SystemCertPool；Linux 上 SystemCertPool
 // 优先读取 SSL_CERT_FILE 环境变量，且进程内只加载一次（sync.Once 缓存）。
 // 因此必须在任何 TLS 握手发生之前设置该环境变量，否则缓存的是真实系统证书池，
@@ -99,7 +99,7 @@ func generateTestCertificate() (certPEM []byte, tlsCert tls.Certificate, err err
 
 // startTLSOn443 在 127.0.0.1:443 启动 httptest TLS 测试服务器。
 //
-// ScanIP/TestSpeed/checkWSAvailability 都固定拨号目标 IP 的 443 端口，
+// scanIPWithSNI/testSpeed/checkWSAvailability 都固定拨号目标 IP 的 443 端口，
 // 无法注入自定义端口，因此只能绑定 443；非特权环境绑定失败时跳过用例
 // （t.Skip），失败路径用例不依赖该服务器，仍会正常执行。
 // 服务器证书由 testTLSCert 提供，客户端经 SSL_CERT_FILE 信任。
@@ -117,7 +117,7 @@ func startTLSOn443(t *testing.T, handler http.Handler) {
 }
 
 // startTLSOn443v6 在 [::1]:443 启动 httptest TLS 测试服务器（IPv6 回环），
-// 用于覆盖 ScanIP/TestSpeed/checkWSAvailability 的 IPv6 拨号链路
+// 用于覆盖 scanIPWithSNI/testSpeed/checkWSAvailability 的 IPv6 拨号链路
 // （net.JoinHostPort 对 IPv6 字面量生成 "[::1]:443"）。
 // 与 startTLSOn443 相同：非特权环境或 IPv6 不可用时绑定失败即跳过用例。
 func startTLSOn443v6(t *testing.T, handler http.Handler) {
@@ -135,6 +135,8 @@ func startTLSOn443v6(t *testing.T, handler http.Handler) {
 
 // testLogger 是线程安全的 Logger 桩：RunScanPool/RunDeepTest 的多个 worker
 // 会并发调用 WriteLog（进度条渲染与结果日志），必须加锁避免 -race 报警。
+// 同时实现 scanner.ProgressUI（GetTheme/GetColorCodes），满足
+// RunScanPool/RunDeepTest 所需的 ProgressLogger 组合接口。
 type testLogger struct {
 	mu   sync.Mutex
 	msgs []string
@@ -188,15 +190,15 @@ func TestSpeedDialTimeout(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// ScanIP
+// scanIPWithSNI
 // ---------------------------------------------------------------------------
 
-// TestScanIP_CanceledContext 验证已取消的上下文立即返回失败，不发起拨号。
-func TestScanIP_CanceledContext(t *testing.T) {
+// TestScanIPWithSNI_CanceledContext 验证已取消的上下文立即返回失败，不发起拨号。
+func TestScanIPWithSNI_CanceledContext(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
-	res := ScanIP(ctx, "127.0.0.1", "example.com", time.Second, 10000)
+	res := scanIPWithSNI(ctx, "127.0.0.1", "example.com", time.Second, 10000)
 	if res.IsSuccess {
 		t.Fatal("已取消的上下文不应探测成功")
 	}
@@ -208,19 +210,19 @@ func TestScanIP_CanceledContext(t *testing.T) {
 // TestScanIP_UnreachableIP 验证不可达 IP 判为失败。
 // 127.0.0.1:443 无监听时拨号立即被拒绝；即便本机恰好有服务监听 443，
 // 非 TLS 服务或证书不匹配也会使握手失败，两种情况都应判失败。
-func TestScanIP_UnreachableIP(t *testing.T) {
-	res := ScanIP(context.Background(), "127.0.0.1", "example.com", 2*time.Second, 10000)
+func TestScanIPWithSNI_UnreachableIP(t *testing.T) {
+	res := scanIPWithSNI(context.Background(), "127.0.0.1", "example.com", 2*time.Second, 10000)
 	if res.IsSuccess {
 		t.Fatal("不可达 IP 不应探测成功")
 	}
 }
 
-// TestScanIP_HandshakeInterruptedByContext 验证 TLS 握手随 ctx 取消立即返回：
-// 服务端接受 TCP 连接但永不完成握手（模拟握手停滞），ctx 取消后 ScanIP
+// TestScanIPWithSNI_HandshakeInterruptedByContext 验证 TLS 握手随 ctx 取消立即返回：
+// 服务端接受 TCP 连接但永不完成握手（模拟握手停滞），ctx 取消后 scanIPWithSNI
 // 必须立即返回失败，而不是占住 worker 直到 timeout deadline。
 // 旧实现（SetDeadline + Handshake）会阻塞满 30s，本用例将超时失败。
 // 需要绑定 127.0.0.1:443，非特权环境自动跳过。
-func TestScanIP_HandshakeInterruptedByContext(t *testing.T) {
+func TestScanIPWithSNI_HandshakeInterruptedByContext(t *testing.T) {
 	ln, err := net.Listen("tcp", "127.0.0.1:443")
 	if err != nil {
 		t.Skipf("无法绑定 127.0.0.1:443（需要特权），跳过该用例: %v", err)
@@ -250,7 +252,7 @@ func TestScanIP_HandshakeInterruptedByContext(t *testing.T) {
 	}()
 
 	start := time.Now()
-	res := ScanIP(ctx, "127.0.0.1", "example.com", 30*time.Second, 10000)
+	res := scanIPWithSNI(ctx, "127.0.0.1", "example.com", 30*time.Second, 10000)
 	elapsed := time.Since(start)
 
 	if res.IsSuccess {
@@ -262,14 +264,14 @@ func TestScanIP_HandshakeInterruptedByContext(t *testing.T) {
 	}
 }
 
-// TestScanIP_TLSHandshakeSuccess 验证 TCP + TLS 握手成功时返回成功结果与延迟。
+// TestScanIPWithSNI_TLSHandshakeSuccess 验证 TCP + TLS 握手成功时返回成功结果与延迟。
 // 需要绑定 127.0.0.1:443，非特权环境自动跳过。
-func TestScanIP_TLSHandshakeSuccess(t *testing.T) {
+func TestScanIPWithSNI_TLSHandshakeSuccess(t *testing.T) {
 	startTLSOn443(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	}))
 
-	res := ScanIP(context.Background(), "127.0.0.1", "example.com", 5*time.Second, 10000)
+	res := scanIPWithSNI(context.Background(), "127.0.0.1", "example.com", 5*time.Second, 10000)
 	if !res.IsSuccess {
 		t.Fatalf("TLS 握手成功应返回 IsSuccess=true: %+v", res)
 	}
@@ -284,15 +286,15 @@ func TestScanIP_TLSHandshakeSuccess(t *testing.T) {
 	}
 }
 
-// TestScanIP_IPv6Loopback 验证 IPv6 回环地址的扫描链路：
+// TestScanIPWithSNI_IPv6Loopback 验证 IPv6 回环地址的扫描链路：
 // network 判定为 tcp6 + net.JoinHostPort 生成 "[::1]:443" 拨号成功。
 // 需要绑定 [::1]:443，非特权环境自动跳过。
-func TestScanIP_IPv6Loopback(t *testing.T) {
+func TestScanIPWithSNI_IPv6Loopback(t *testing.T) {
 	startTLSOn443v6(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	}))
 
-	res := ScanIP(context.Background(), "::1", "example.com", 5*time.Second, 10000)
+	res := scanIPWithSNI(context.Background(), "::1", "example.com", 5*time.Second, 10000)
 	if !res.IsSuccess {
 		t.Fatalf("IPv6 回环 TLS 握手成功应返回 IsSuccess=true: %+v", res)
 	}
@@ -304,13 +306,76 @@ func TestScanIP_IPv6Loopback(t *testing.T) {
 	}
 }
 
+// TestScanNetwork 验证拨号网络判定按地址族而非字符串含 ":"：
+// IPv4-mapped IPv6（::ffff:1.2.3.4）含 ":" 但必须走 tcp（旧实现
+// strings.Contains(ip, ":") 会误强制 tcp6，部分系统上拨号失败）。
+func TestScanNetwork(t *testing.T) {
+	tests := []struct {
+		name     string
+		ip       string
+		expected string
+	}{
+		{"IPv4 点分十进制", "1.2.3.4", "tcp"},
+		{"IPv4-mapped IPv6", "::ffff:1.2.3.4", "tcp"},
+		{"IPv4-mapped 全 1", "::ffff:255.255.255.255", "tcp"},
+		{"IPv6 回环", "::1", "tcp6"},
+		{"IPv6 全局地址", "2001:db8::1", "tcp6"},
+		{"IPv6 链路本地", "fe80::1", "tcp6"},
+		{"非法输入兜底 tcp", "not-an-ip", "tcp"},
+		{"空字符串兜底 tcp", "", "tcp"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := scanNetwork(tt.ip); got != tt.expected {
+				t.Fatalf("scanNetwork(%q) = %q, want %q", tt.ip, got, tt.expected)
+			}
+		})
+	}
+}
+
+// TestScanIPWithSNI_IPv4Mapped 验证 IPv4-mapped IPv6 地址（::ffff:127.0.0.1）
+// 不被强制走 tcp6：按地址族判定为 tcp 后成功拨号 127.0.0.1:443 并完成
+// TLS 握手。需要绑定 127.0.0.1:443，非特权环境自动跳过。
+func TestScanIPWithSNI_IPv4Mapped(t *testing.T) {
+	startTLSOn443(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	res := scanIPWithSNI(context.Background(), "::ffff:127.0.0.1", "example.com", 5*time.Second, 10000)
+	if !res.IsSuccess {
+		t.Fatalf("IPv4-mapped 地址应走 tcp 成功拨号并握手: %+v", res)
+	}
+	if res.IP != "::ffff:127.0.0.1" {
+		t.Fatalf("IP = %q, want ::ffff:127.0.0.1", res.IP)
+	}
+}
+
 // ---------------------------------------------------------------------------
-// TestSpeed
+// testSpeed
 // ---------------------------------------------------------------------------
+
+// runTestSpeed 是测试辅助：复刻原 TestSpeed 导出入口的行为——解析 domain、
+// 自建 Transport 后调用 testSpeed。导出入口已删除（生产路径 RunDeepTest
+// 直接走 testSpeed + 共享 Transport），此辅助仅保留测试覆盖。
+func runTestSpeed(parentCtx context.Context, ip, domain string, timeout time.Duration, l *testLogger) (float64, time.Duration, error) {
+	// 修正 domain 参数，统一为 https URL（去掉端口）与纯主机名
+	u, hostDomain, err := parseHostURL(domain)
+	if err != nil {
+		return 0, 0, fmt.Errorf("无效的域名 %q: %w", domain, err)
+	}
+
+	// 拨号超时随测速总时长缩放（取一半），不能固定 5s
+	transport := newSpeedTransport(hostDomain, speedDialTimeout(timeout))
+	// 测速返回前关闭空闲连接，防止文件描述符泄漏
+	defer transport.CloseIdleConnections()
+
+	return testSpeed(parentCtx, ip, u, hostDomain, timeout, l, transport)
+}
 
 // TestTestSpeed_InvalidDomain 验证非法域名在构造请求前即返回错误。
 func TestTestSpeed_InvalidDomain(t *testing.T) {
-	_, err := TestSpeed(context.Background(), "127.0.0.1", "http://[::1", time.Second, &testLogger{})
+	_, _, err := runTestSpeed(context.Background(), "127.0.0.1", "http://[::1", time.Second, &testLogger{})
 	if err == nil || !strings.Contains(err.Error(), "无效的域名") {
 		t.Fatalf("非法域名应返回错误, got %v", err)
 	}
@@ -318,13 +383,14 @@ func TestTestSpeed_InvalidDomain(t *testing.T) {
 
 // TestTestSpeed_UnreachableIP 验证不可达 IP 测速返回错误。
 func TestTestSpeed_UnreachableIP(t *testing.T) {
-	_, err := TestSpeed(context.Background(), "127.0.0.1", "example.com", 2*time.Second, &testLogger{})
+	_, _, err := runTestSpeed(context.Background(), "127.0.0.1", "example.com", 2*time.Second, &testLogger{})
 	if err == nil {
 		t.Fatal("不可达 IP 测速应返回错误")
 	}
 }
 
-// TestTestSpeed_DownloadSpeed 验证完整下载路径：收到响应体、计算速度并记录耗时日志。
+// TestTestSpeed_DownloadSpeed 验证完整下载路径：收到响应体、计算速度并返回
+// 下载耗时（耗时不再逐 IP 打印日志，由调用方并入成功日志单行输出）。
 // 响应体 1MB 低于 10MB 采样阈值，服务端关闭连接（EOF）即结算速度。
 func TestTestSpeed_DownloadSpeed(t *testing.T) {
 	payload := bytes.Repeat([]byte("x"), 1<<20)
@@ -333,15 +399,18 @@ func TestTestSpeed_DownloadSpeed(t *testing.T) {
 	}))
 
 	l := &testLogger{}
-	speed, err := TestSpeed(context.Background(), "127.0.0.1", "example.com", 10*time.Second, l)
+	speed, elapsed, err := runTestSpeed(context.Background(), "127.0.0.1", "example.com", 10*time.Second, l)
 	if err != nil {
 		t.Fatalf("测速不应失败: %v", err)
 	}
 	if speed <= 0 {
 		t.Fatalf("speed = %v, 应大于 0", speed)
 	}
-	if !l.contains("下载耗费时间") {
-		t.Error("应记录下载耗时日志")
+	if elapsed <= 0 {
+		t.Fatalf("elapsed = %v, 应大于 0", elapsed)
+	}
+	if l.contains("下载耗费时间") {
+		t.Error("不应再逐 IP 打印下载耗时日志（耗时已并入调用方成功日志）")
 	}
 }
 
@@ -355,7 +424,7 @@ func TestTestSpeed_IPv6Loopback(t *testing.T) {
 	}))
 
 	l := &testLogger{}
-	speed, err := TestSpeed(context.Background(), "::1", "example.com", 10*time.Second, l)
+	speed, _, err := runTestSpeed(context.Background(), "::1", "example.com", 10*time.Second, l)
 	if err != nil {
 		t.Fatalf("IPv6 测速不应失败: %v", err)
 	}
@@ -374,7 +443,7 @@ func TestTestSpeed_NonOKStatus(t *testing.T) {
 		w.Write(payload)
 	}))
 
-	_, err := TestSpeed(context.Background(), "127.0.0.1", "example.com", 10*time.Second, &testLogger{})
+	_, _, err := runTestSpeed(context.Background(), "127.0.0.1", "example.com", 10*time.Second, &testLogger{})
 	if err == nil || !strings.Contains(err.Error(), "非 2xx") {
 		t.Fatalf("403 错误页应返回非 2xx 错误, got %v", err)
 	}
@@ -386,14 +455,14 @@ func TestTestSpeed_NoBodyData(t *testing.T) {
 		// 不写任何响应体，直接结束请求
 	}))
 
-	_, err := TestSpeed(context.Background(), "127.0.0.1", "example.com", 5*time.Second, &testLogger{})
+	_, _, err := runTestSpeed(context.Background(), "127.0.0.1", "example.com", 5*time.Second, &testLogger{})
 	if err == nil || !strings.Contains(err.Error(), "测速数据不足") {
 		t.Fatalf("空响应体应返回“测速数据不足”, got %v", err)
 	}
 }
 
 // TestTestSpeed_FirstByteWatchdog 验证首字节看门狗：服务端发送响应头后
-// 永不写响应体，TestSpeed 应在 firstByteTimeout（2s）内取消测速并返回
+// 永不写响应体，testSpeed 应在 firstByteTimeout（2s）内取消测速并返回
 // ErrFirstByteTimeout 哨兵错误，同时记录“首字节超时”日志，
 // 而不是等满整个测速超时（30s）。
 func TestTestSpeed_FirstByteWatchdog(t *testing.T) {
@@ -407,7 +476,7 @@ func TestTestSpeed_FirstByteWatchdog(t *testing.T) {
 
 	l := &testLogger{}
 	start := time.Now()
-	_, err := TestSpeed(context.Background(), "127.0.0.1", "example.com", 30*time.Second, l)
+	_, _, err := runTestSpeed(context.Background(), "127.0.0.1", "example.com", 30*time.Second, l)
 	elapsed := time.Since(start)
 
 	if !errors.Is(err, ErrFirstByteTimeout) {

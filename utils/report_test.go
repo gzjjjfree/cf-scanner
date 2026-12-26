@@ -62,6 +62,81 @@ func TestAppendToJSONFileDedupesExistingAndNew(t *testing.T) {
 	}
 }
 
+func TestAppendToJSONFileEmptyResultsDoesNotCreateFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "okresult.json")
+
+	// 结果为空且文件不存在：不应写盘（避免落盘 "null"）
+	if err := AppendToJSONFile(path, nil, newTestLogger()); err != nil {
+		t.Fatalf("空结果追加失败: %v", err)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("空结果不应创建文件, stat err = %v", err)
+	}
+
+	// 结果为空切片同样不写盘
+	if err := AppendToJSONFile(path, []types.FinalResult{}, newTestLogger()); err != nil {
+		t.Fatalf("空切片追加失败: %v", err)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("空切片不应创建文件, stat err = %v", err)
+	}
+}
+
+func TestAppendToJSONFileAllDuplicatesDoesNotCreateFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "okresult.json")
+	if err := AppendToJSONFile(path, []types.FinalResult{{IP: "192.0.2.1"}}, newTestLogger()); err != nil {
+		t.Fatalf("首次追加失败: %v", err)
+	}
+
+	// 文件存在但新结果全部重复：内容保持不变
+	before, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("读取文件失败: %v", err)
+	}
+	if err := AppendToJSONFile(path, []types.FinalResult{{IP: "192.0.2.1"}}, newTestLogger()); err != nil {
+		t.Fatalf("重复追加失败: %v", err)
+	}
+	after, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("读取文件失败: %v", err)
+	}
+	if !strings.EqualFold(string(before), string(after)) {
+		t.Errorf("全部重复时文件内容被改写:\nbefore: %s\nafter: %s", before, after)
+	}
+}
+
+func TestAppendToJSONFileNormalizesIPv6Forms(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "okresult.json")
+
+	// 模拟旧文件：手工写入非归一化形式（大写/前导零）的地址
+	manual := `[{"address":"2001:DB8:0:0:0:0:0:1"}]`
+	if err := os.WriteFile(path, []byte(manual), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 追加同一地址的不同合法文本形式（压缩/小写）与一个新地址：
+	// 前两者归一化后与旧文件条目相同，应被去重；新地址正常追加。
+	if err := AppendToJSONFile(path, []types.FinalResult{
+		{IP: "2001:db8::1"},
+		{IP: "2001:0DB8::1"},
+		{IP: "2001:db8::2"},
+	}, newTestLogger()); err != nil {
+		t.Fatalf("追加失败: %v", err)
+	}
+
+	got := readJSONAddresses(t, path)
+	// 旧文件条目原样保留（不改写历史数据），新条目按归一化形式存储
+	want := []string{"2001:DB8:0:0:0:0:0:1", "2001:db8::2"}
+	if len(got) != len(want) {
+		t.Fatalf("地址数量 = %d, want %d: %v", len(got), len(want), got)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Errorf("第 %d 条地址 = %q, want %q", i, got[i], want[i])
+		}
+	}
+}
+
 func TestAppendToJSONFileOnlyWritesAddressField(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "okresult.json")
 	if err := AppendToJSONFile(path, []types.FinalResult{{IP: "192.0.2.1", Latency: "1ms"}}, newTestLogger()); err != nil {
@@ -96,7 +171,7 @@ func TestAppendToJSONFileLeavesNoTempFiles(t *testing.T) {
 		t.Fatal(err)
 	}
 	// 允许目标文件与跨进程锁文件（okresult.json.lock，有意保留，见
-	// fileutil.WithFileLock 注释）；其余临时文件（*.tmp* 等）不允许残留。
+	// fileutil.WithFileLockTimeout 注释）；其余临时文件（*.tmp* 等）不允许残留。
 	for _, entry := range entries {
 		if entry.Name() != "okresult.json" && entry.Name() != "okresult.json.lock" {
 			t.Errorf("留下临时文件: %s", entry.Name())

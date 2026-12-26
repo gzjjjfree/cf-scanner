@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -22,17 +23,63 @@ const (
 	resultsBuffer   = 200
 )
 
+// ProgressUI 是进度条 UI 配置接口（主题与颜色码开关）。
+// 定义在唯一消费方 scanner 包（RunScanPool/RunDeepTest 构建进度条），
+// 使 internal/types 的领域接口（types.Logger）不依赖具体进度条库；
+// 未来更换进度条库只需改本接口与 cmd 侧实现，其余调用点不受影响。
+type ProgressUI interface {
+	GetTheme() progressbar.Theme // 获取进度条主题
+	GetColorCodes() bool         // 是否启用 ANSI 颜色码
+}
+
+// ProgressLogger 是日志 + 进度条 UI 配置的组合接口，仅供构建进度条的
+// RunScanPool/RunDeepTest 使用。cmd 层的 rootLogger 同时实现
+// types.Logger 与 ProgressUI，单实例即满足本接口（由 cmd 层组合传入）；
+// 纯日志场景（utils、scanner 其余函数）只需 types.Logger。
+type ProgressLogger interface {
+	types.Logger
+	ProgressUI
+}
+
 // RunScanPool 启动并发扫描。conf 为启动阶段构建好的只读配置（按值传入），
 // 运行期不再修改，无需锁保护。worker 数/目标域名/延迟阈值直接取自
 // conf.NThreads/conf.SniDomain/conf.MaxLatency，不再重复传参（避免两个真相来源漂移）；
 // total 为待扫描 IP 总数，由调用方统计（仅用于进度条）。
-func RunScanPool(ctx context.Context, conf ScanConfig, ipGroups [][]string, total int, l types.Logger) []types.FinalResult {
+//
+// error 非 nil 表示测试地址非法等基础性失败（原因已通过 logger 输出），
+// 此时返回 nil 结果——调用方必须据此终止，不得把"无效域名终止"误报为
+// "没有 IP 通过测试"之类的网络诊断结论。error 为 nil 且结果为空才是
+// "所有 IP 均未通过连通性/延迟测试"。
+func RunScanPool(ctx context.Context, conf ScanConfig, ipGroups [][]string, total int, l ProgressLogger) ([]types.FinalResult, error) {
+	// 兜底：RunScanPool 是导出 API，直接调用方可能未经 Check() 钳制。
+	// NThreads <= 0 时不会启动任何 worker，投放协程填满缓冲后永久阻塞在
+	// jobs <- ip，导致 goroutine 泄漏且返回空结果无任何报错。
+	// 兜底为 Check 的默认值 100 并告警（conf 按值传入，修改不影响调用方）。
+	if conf.NThreads <= 0 {
+		l.WriteLog(fmt.Sprintf("⚠️ 并发协程数 %d 无效，已使用默认值 100\n", conf.NThreads))
+		conf.NThreads = 100
+	}
+
+	// MaxLatency 兜底：scanIPWithSNI 以 latencyUs > latency*1000 比较（latency
+	// 单位 ms）。MaxLatency > math.MaxInt64/1000 时 latency*1000 溢出为负数，
+	// 所有 IP 都被判为"延迟超标"（静默空结果）；MaxLatency <= 0 同样全判超标。
+	// 兜底：过大值钳制到最大不溢出值（保留"近乎不限"语义），无效值用 Check()
+	// 的默认值 200，并告警（conf 按值传入，修改不影响调用方）。
+	const maxSafeLatencyMS = math.MaxInt64 / 1000
+	if conf.MaxLatency <= 0 {
+		l.WriteLog(fmt.Sprintf("⚠️ 最大延迟 %dms 无效，已使用默认值 200ms\n", conf.MaxLatency))
+		conf.MaxLatency = 200
+	} else if conf.MaxLatency > maxSafeLatencyMS {
+		l.WriteLog(fmt.Sprintf("⚠️ 最大延迟 %dms 过大，已钳制为 %dms 以避免溢出\n", conf.MaxLatency, maxSafeLatencyMS))
+		conf.MaxLatency = maxSafeLatencyMS
+	}
+
 	// 预解析 SNI 主机名（P2 优化）：避免每个 IP 重复 url.Parse。
 	// 非法域名在此一次性失败并告警，而不是逐 IP 静默失败。
 	sni, serr := extractHost(conf.SniDomain)
 	if serr != nil {
 		l.WriteLog(fmt.Sprintf("⚠️ 测试地址 %q 无效: %v，扫描终止\n", conf.SniDomain, serr))
-		return nil
+		return nil, fmt.Errorf("测试地址 %q 无效: %w", conf.SniDomain, serr)
 	}
 
 	jobs := make(chan string, scanQueueBuffer)
@@ -79,7 +126,7 @@ func RunScanPool(ctx context.Context, conf ScanConfig, ipGroups [][]string, tota
 					// 执行扫描（SNI 已预解析，延迟阈值取自 conf，与 flag 单一来源）
 					res := scanIPWithSNI(ctx, ip, sni, scanTimeout, conf.MaxLatency)
 
-					// 再次检查，防止在 ScanIP 完成期间 ctx 被取消
+					// 再次检查，防止在 scanIPWithSNI 完成期间 ctx 被取消
 					if ctx.Err() != nil {
 						return
 					}
@@ -138,7 +185,7 @@ func RunScanPool(ctx context.Context, conf ScanConfig, ipGroups [][]string, tota
 		return finalResults[i].RawLatency < finalResults[j].RawLatency
 	})
 
-	return finalResults
+	return finalResults, nil
 }
 
 // deepTestWorkers 深度测速阶段的并发 worker 数
@@ -153,7 +200,33 @@ const deepTestLimitFactor = 3
 // conf 为启动阶段构建好的只读配置（按值传入），worker 并发运行期间不会被修改。
 // 目标域名/最低速率直接取自 conf.SniDomain/conf.MinSpeed，不再重复传参；
 // outCount 为调用方期望保留的结果数量（--out-num），保留为显式参数。
-func RunDeepTest(ctx context.Context, conf ScanConfig, outCount int, finalResults []types.FinalResult, l types.Logger) []types.FinalResult {
+func RunDeepTest(ctx context.Context, conf ScanConfig, outCount int, finalResults []types.FinalResult, l ProgressLogger) []types.FinalResult {
+	// 兜底：RunDeepTest 是导出 API，直接调用方可能未经 Check() 钳制。
+	// outCount <= 0 时 limit/workers 均为 0，函数静默返回 nil，调用方无法
+	// 区分"无合格 IP"与"参数无效"。兜底为 1 并告警（与 RunScanPool 对
+	// NThreads <= 0 的兜底风格一致）。
+	if outCount <= 0 {
+		l.WriteLog(fmt.Sprintf("⚠️ 结果数量 %d 无效，已使用默认值 1\n", outCount))
+		outCount = 1
+	}
+
+	// WsConnect 兜底：RunDeepTest 是导出 API，直接调用方可能未经 Check() 清洗。
+	// 非法 WS 路径会使 checkWSAvailabilityWithHost 对每个 IP 返回配置错误；
+	// 若被映射为"WS 被封锁"，全部候选会被写入黑名单（全量误拉黑）。
+	// conf 按值传入，此处清空仅禁用本次运行的 WS 检测并告警。
+	if conf.WsConnect != "" && !IsValidWSPath(conf.WsConnect) {
+		l.WriteLog(fmt.Sprintf("⚠️ WS 路径 %q 非法，本次运行已禁用 WS 检测\n", conf.WsConnect))
+		conf.WsConnect = ""
+	}
+
+	// MinSpeed 兜底：NaN 对任何数值比较均为 false，测速筛选 speed < NaN 恒为
+	// false，任何测速成功的 IP 都会通过阈值（过滤静默失效，结果混入慢节点）。
+	// CLI 入口经 Check() 保证；直接调用方兜底为 Check() 的默认值 5 并告警。
+	if math.IsNaN(conf.MinSpeed) {
+		l.WriteLog(fmt.Sprintf("⚠️ 最低下载速度 %v 无效（NaN），已使用默认值 5\n", conf.MinSpeed))
+		conf.MinSpeed = 5
+	}
+
 	if len(finalResults) == 0 {
 		return nil
 	}
@@ -222,7 +295,7 @@ func RunDeepTest(ctx context.Context, conf ScanConfig, outCount int, finalResult
 				// WS 检查与测速并发执行：避免两者耗时相加。
 				// WS 失败时 helper 会取消测速并返回 wsBlocked。
 				// u/hostDomain/transport 为整批预解析与共享资源（P1/P2 优化）。
-				speed, err, wsBlocked := conf.runSpeedWithWSCheck(testCtx, bestIP, u, hostDomain, speedTimeout, transport, l)
+				speed, elapsed, err, wsBlocked := conf.runSpeedWithWSCheck(testCtx, bestIP, u, hostDomain, speedTimeout, transport, l)
 				bar.Add(1)
 
 				if wsBlocked {
@@ -247,7 +320,9 @@ func RunDeepTest(ctx context.Context, conf ScanConfig, outCount int, finalResult
 					l.WriteLog(fmt.Sprintf("速率过低: [%s] 速度: %.2f MB/s\n", bestIP, speed))
 					continue
 				} else {
-					l.WriteLog(fmt.Sprintf("🚀 [%s] 速度: %.2f MB/s\n", bestIP, speed))
+					// 耗时并入成功日志单行输出（不再逐 IP 单独打印"下载耗费时间"，
+					// 避免 10 worker 并发时日志交错刷屏）
+					l.WriteLog(fmt.Sprintf("🚀 [%s] 速度: %.2f MB/s（耗时 %.2fs）\n", bestIP, speed, elapsed.Seconds()))
 				}
 
 				mu.Lock()
@@ -287,20 +362,18 @@ func RunDeepTest(ctx context.Context, conf ScanConfig, outCount int, finalResult
 
 	// 用户中断路径：未处理的任务不会执行 bar.Add(1)，补齐剩余计数，
 	// 避免残缺进度条被误读为"卡住"。凑满 outCount 的正常提前退出
-	// （testCtx 取消、ctx 未取消）不补齐——剩余候选并未测速，结果另行输出。
+	// （testCtx 取消、ctx 未取消）不补齐进度条——剩余候选并未测速，
+	// 但打印一行提示，避免"进度条没走完就出结果"被误读为卡住。
 	if ctx.Err() != nil {
 		if remaining := int64(limit) - bar.State().CurrentNum; remaining > 0 {
 			bar.Add(int(remaining))
 		}
+	} else if testCtx.Err() != nil && atomic.LoadInt32(&passed) >= int32(outCount) {
+		l.WriteLog(fmt.Sprintf("已凑满 %d 个优质 IP，跳过剩余候选\n", outCount))
 	}
 
-	if ctx.Err() != nil {
-		l.WriteLog("🛑 深度测速已手动停止")
-	} else if conf.BlacklistPath != "" {
-		SaveNotWork(conf.BlacklistPath, invalidIPs, l)
-	} else if len(invalidIPs) > 0 {
-		l.WriteLog(fmt.Sprintf("黑名单未启用（未指定 --blacklist-path），%d 个不可用 IP 未写入黑名单\n", len(invalidIPs)))
-	}
+	// 汇总失效结果：中断路径同样保存已确认项（见 finalizeDeepTest）
+	finalizeDeepTest(ctx, conf, invalidIPs, l)
 
 	// 按速度再次排序
 	sort.Slice(finalSorted, func(i, j int) bool {
@@ -313,4 +386,20 @@ func RunDeepTest(ctx context.Context, conf ScanConfig, outCount int, finalResult
 	}
 
 	return finalSorted
+}
+
+// finalizeDeepTest 汇总深度测速的失效结果：invalidIPs 只含已确认 WS 被封锁
+// 的 IP（未测速项不在其中），因此中断路径（ctx 取消，Ctrl+C/Esc）下照常
+// 写入黑名单同样安全——与 CheckWSConnections/finalizeWSResults 的中断汇总
+// 语义一致，避免本轮已确认的失效 IP 丢失、下次扫描重复探测。
+// blacklistPath 为空（黑名单关闭的默认语义）时跳过写入并提示。
+func finalizeDeepTest(ctx context.Context, conf ScanConfig, invalidIPs []types.IPAddr, l types.Logger) {
+	if conf.BlacklistPath != "" {
+		SaveNotWork(conf.BlacklistPath, invalidIPs, l)
+	} else if len(invalidIPs) > 0 {
+		l.WriteLog(fmt.Sprintf("黑名单未启用（未指定 --blacklist-path），%d 个不可用 IP 未写入黑名单\n", len(invalidIPs)))
+	}
+	if ctx.Err() != nil {
+		l.WriteLog("🛑 深度测速已手动停止")
+	}
 }

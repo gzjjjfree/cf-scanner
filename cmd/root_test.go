@@ -42,36 +42,46 @@ func TestRootCmdVersionFlag(t *testing.T) {
 
 // TestRootCmdVersionFlagSkipsCheckWarnings 验证 --version 不触发 Check()
 // 的告警输出：即使配置非法（越界输出路径），--version 输出也只含
-// 版本号，不得出现 "⚠️" 等与版本号无关的清洗告警。
+// 版本号，stdout 与 stderr 均不得出现 "⚠️" 等与版本号无关的清洗告警
+// （Check() 告警写 stderr，故两条流都要捕获检查）。
 func TestRootCmdVersionFlagSkipsCheckWarnings(t *testing.T) {
 	saved := conf
 	defer func() { conf = saved }()
 	conf.OutPrefix = "../evil" // 会触发 Check() 越界告警的非法配置
 	conf.ShowVer = true
 
-	oldStdout := os.Stdout
-	r, w, err := os.Pipe()
+	oldStdout, oldStderr := os.Stdout, os.Stderr
+	stdoutR, stdoutW, err := os.Pipe()
 	if err != nil {
-		t.Fatalf("创建管道失败: %v", err)
+		t.Fatalf("创建 stdout 管道失败: %v", err)
 	}
-	os.Stdout = w
+	stderrR, stderrW, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("创建 stderr 管道失败: %v", err)
+	}
+	os.Stdout, os.Stderr = stdoutW, stderrW
 
 	rootCmd.SetArgs([]string{"--version"})
 	execErr := rootCmd.Execute()
 
-	w.Close()
-	os.Stdout = oldStdout
-	out, _ := io.ReadAll(r)
+	stdoutW.Close()
+	stderrW.Close()
+	os.Stdout, os.Stderr = oldStdout, oldStderr
+	stdoutOut, _ := io.ReadAll(stdoutR)
+	stderrOut, _ := io.ReadAll(stderrR)
 
 	if execErr != nil {
 		t.Fatalf("Execute 失败: %v", execErr)
 	}
-	s := string(out)
+	s := string(stdoutOut)
 	if !strings.Contains(s, "cf-scanner version") {
 		t.Fatalf("--version 输出异常: %q", s)
 	}
 	if strings.Contains(s, "⚠️") {
-		t.Errorf("--version 不应触发 Check() 告警: %q", s)
+		t.Errorf("--version 不应触发 Check() 告警（stdout）: %q", s)
+	}
+	if strings.Contains(string(stderrOut), "⚠️") {
+		t.Errorf("--version 不应触发 Check() 告警（stderr）: %q", string(stderrOut))
 	}
 }
 
@@ -272,7 +282,7 @@ func TestRootCmdFlagDefaults(t *testing.T) {
 		"speed-timeout":    "5",
 		"scan-timeout":     "2",
 		"out-num":          "10",
-		"out-put":          scanner.DefaultOutPrefix,
+		"output":           scanner.DefaultOutPrefix,
 		"push-json":        scanner.DefaultJsonPath,
 		"v5-tag":           "custom-build",
 		"ipv6-list-sha256": "",

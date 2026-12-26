@@ -7,6 +7,7 @@ import (
 	"os/signal"
 	"syscall"
 
+	"github.com/gzjjjfree/cf-scanner/internal/fileutil"
 	"github.com/gzjjjfree/cf-scanner/scanner"
 	"github.com/spf13/cobra"
 )
@@ -44,13 +45,25 @@ var rootCmd = &cobra.Command{
 	Run: func(cmd *cobra.Command, args []string) {
 		// 优先处理版本号逻辑（无需 ctx/键盘/信号处理，提前返回）。
 		// 必须在 Check() 之前：版本号打印不需要清洗配置，否则用户只看
-		// 版本号时也会被 Check() 的"输出路径无效/越界"等告警干扰。
+		// 版本号时也会被 Check() 的"路径无效/越界"等告警干扰。
 		if conf.ShowVer {
 			fmt.Printf("cf-scanner version %s\n", Version)
 			return
 		}
 
-		conf.Check()
+		// Check 钳制/清洗配置，告警以列表返回（scanner 包不直接写 os.Stderr，
+		// 保持分层：嵌入式调用方可捕获/重定向/忽略），CLI 层统一经 printErr
+		// 写 stderr：stdout 承载正常输出，stderr 承载错误，`2>err.log` 可捕获。
+		for _, warn := range conf.Check() {
+			printErr("%s", warn)
+		}
+
+		// 平台能力提示：Windows 无跨进程文件锁（flock 不可用，见
+		// fileutil.LockSupported），多实例并发写 notwork.json/okresult.json
+		// 可能互相覆盖更新。明确限制并发实例，启动时提示用户。
+		if !fileutil.LockSupported {
+			printErr("⚠️ 当前平台不支持跨进程文件锁，请避免同时运行多个 cf-scanner 实例\n")
+		}
 
 		// 创建扫描上下文；信号协程通过闭包捕获局部 cancel，
 		// 无需全局 CancelScan，也不存在空指针窗口。
@@ -62,7 +75,9 @@ var rootCmd = &cobra.Command{
 		// keyboard.Close() can execute and restore the terminal to normal mode.
 		// Without this, SIGTERM/SIGHUP would leave the terminal in raw mode
 		// (typing no longer echoed) because the process dies before cleanup.
-		sigChan := make(chan os.Signal, 1)
+		// 缓冲 2：连续快速双信号时第二个信号不会因缓冲满被 signal.Notify
+		// 丢弃，保证"第二次信号强制退出"安全网在极端卡死场景下必然生效。
+		sigChan := make(chan os.Signal, 2)
 		signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
 		// mainDone 由下方 defer 关闭：主流程（含优雅退出清理）结束时通知信号
 		// 协程退出，避免泄漏。必须与 ctx 取消解耦——cancel() 后 ctx.Done()
@@ -82,7 +97,7 @@ var rootCmd = &cobra.Command{
 					// 注意 os.Exit 会跳过 defer（键盘监听等清理不再执行），
 					// 这是强制退出的有意取舍。
 					if gotSignal {
-						fmt.Println("\n再次收到信号，强制退出。")
+						printErr("\n再次收到信号，强制退出。\n")
 						os.Exit(1)
 					}
 					gotSignal = true
@@ -129,9 +144,9 @@ func Execute() {
 
 func init() {
 	// 1. 扫描与连接设置
-	rootCmd.Flags().StringVarP(&conf.FilePath, "file", "f", "ip.txt", "包含 IP 段的文件路径：每行一个 CIDR/单 IP（IPv4 与 IPv6 可混排），或 JSON 数组格式；文件不存在时自动下载 Cloudflare 官方 IPv4 列表 (ips-v4) 到该路径")
-	rootCmd.Flags().StringVar(&conf.IPv6FilePath, "ipv6-file", "", "可选：IPv6 地址列表文件路径（每行 IPv6 CIDR/单 IP，或 JSON，IPv4/IPv6 可混排），与 -f 列表合并扫描；文件不存在时自动下载 Cloudflare IPv6 列表 (ips-v6)")
-	rootCmd.Flags().StringVarP(&conf.SniDomain, "domain", "d", "speed.cloudflare.com/__down?bytes=100000000", `SNI 域名或测速下载链接
+	rootCmd.Flags().StringVarP(&conf.FilePath, "file", "f", scanner.DefaultFilePath, "包含 IP 段的文件路径：每行一个 CIDR/单 IP（IPv4 与 IPv6 可混排），或 JSON 数组格式；文件不存在时自动下载 Cloudflare 官方 IPv4 列表 (ips-v4) 到该路径（路径限制在工作目录内，非法/越界时回退默认值）")
+	rootCmd.Flags().StringVar(&conf.IPv6FilePath, "ipv6-file", "", "可选：IPv6 地址列表文件路径（每行 IPv6 CIDR/单 IP，或 JSON，IPv4/IPv6 可混排），与 -f 列表合并扫描；文件不存在时自动下载 Cloudflare IPv6 列表 (ips-v6)（路径限制在工作目录内，非法/越界时回退默认值）")
+	rootCmd.Flags().StringVarP(&conf.SniDomain, "domain", "d", scanner.DefaultSniDomain, `SNI 域名或测速下载链接
 	在你的服务器网站上创建一个 100MB 的文件，并使用该文件的 URL 作为测速链接，确保域名已接入 Cloudflare 并开启 CDN 代理。
 	生成命令: dd if=/dev/zero of=speedtest.zip bs=1M count=100。参数: -d 你的域名/speedtest.zip`)
 	rootCmd.Flags().IntVarP(&conf.NThreads, "threads", "n", 100, "并发协程数")
@@ -141,12 +156,12 @@ func init() {
 	rootCmd.Flags().Int64VarP(&conf.MaxLatency, "latency", "l", 200, "最大允许延时 (ms)")
 	rootCmd.Flags().Float64VarP(&conf.MinSpeed, "speed", "s", 5.0, "最低下载速度 (MB/s)")
 	rootCmd.Flags().IntVarP(&conf.SpeedTimeout, "speed-timeout", "T", 5, "深度测速阶段每个 IP 的超时时间 (秒)。注意：每个 IP 最多下载 10MB 采样数据，总流量约为 保留数量(--out-num) × 10MB")
-	rootCmd.Flags().IntVarP(&conf.ScanTimeout, "scan-timeout", "S", 2, "扫描阶段每个 IP 的超时时间 (秒，TCP 拨号 + TLS 握手)")
+	rootCmd.Flags().IntVarP(&conf.ScanTimeout, "scan-timeout", "S", 2, "扫描阶段每个 IP 的超时时间 (秒)。注意：TCP 拨号与 TLS 握手各自独立计时，单 IP 最坏耗时约为该值的 2 倍")
 	rootCmd.Flags().IntVarP(&conf.FinalCount, "out-num", "k", 10, "最终结果保留的数量")
 	rootCmd.Flags().StringVar(&conf.BlacklistPath, "blacklist-path", "", "启用黑名单功能并指定黑名单文件路径（如 notwork.json）：扫描时过滤其中已标记失效的 IP，检测失败也写入该文件；不指定则黑名单功能关闭（默认）")
 
 	// 3. 输出与文件处理
-	rootCmd.Flags().StringVarP(&conf.OutPrefix, "out-put", "o", scanner.DefaultOutPrefix, "输出文件的路径前缀：实际生成 前缀.csv 与 前缀.json 两个文件（目录不存在时自动创建）")
+	rootCmd.Flags().StringVarP(&conf.OutPrefix, "output", "o", scanner.DefaultOutPrefix, "输出文件的路径前缀：实际生成 前缀.csv 与 前缀.json 两个文件（目录不存在时自动创建）")
 	rootCmd.Flags().StringVarP(&conf.JsonPath, "push-json", "p", scanner.DefaultJsonPath, "追加输出 JSON 文件的路径：仅指定 --append 时写入（按 address 去重追加）；同时作为 WS 检测的输入文件之一（检测其中地址的 WS 可用性）")
 	rootCmd.Flags().BoolVarP(&conf.AppendMode, "append", "a", false, "是否将扫描结果追加写入 --push-json 指定的文件")
 	rootCmd.Flags().BoolVarP(&conf.DownloadV5, "downloadv5", "y", false, "是否下载 v2ray 定制版 v5-result")

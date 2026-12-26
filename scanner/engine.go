@@ -9,32 +9,30 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"strings"
 	"sync/atomic"
 	"time"
 
 	"github.com/gzjjjfree/cf-scanner/internal/types"
 )
 
-// ScanIP 对指定 IP 进行探测。
-// 导出入口：每次调用解析一次 domain。批量场景（RunScanPool）应预解析
-// SNI 后调用 scanIPWithSNI，避免每个 IP 重复 url.Parse（P2 优化）。
-func ScanIP(ctx context.Context, ip string, domain string, timeout time.Duration, latency int64) types.FinalResult {
-	// 提取纯域名用于 SNI（不含端口；非法域名判为失败，避免 panic）
-	sni, err := extractHost(domain)
-	if err != nil {
-		return types.FinalResult{IP: ip, IsSuccess: false}
+// scanNetwork 按地址族决定 TCP 拨号网络：纯 IPv6 走 "tcp6"，
+// 纯 IPv4 与 IPv4-mapped IPv6（::ffff:1.2.3.4）走 "tcp"。
+// 不能用 strings.Contains(ip, ":") 判定：IPv4-mapped 地址同样含 ":"，
+// 会被误强制为 tcp6，部分系统上拨号失败。net.ParseIP 的 To4() 对
+// 纯 IPv4 与 IPv4-mapped 形式均返回非 nil（Go socket 层也将
+// IPv4-mapped 地址按 IPv4 族处理），故 To4() == nil 即纯 IPv6。
+// 非法输入兜底 "tcp"（拨号必然失败，语义不变）。
+func scanNetwork(ip string) string {
+	if parsed := net.ParseIP(ip); parsed != nil && parsed.To4() == nil {
+		return "tcp6"
 	}
-	return scanIPWithSNI(ctx, ip, sni, timeout, latency)
+	return "tcp"
 }
 
-// scanIPWithSNI 是 ScanIP 的内部实现：sni 为已预解析的纯域名（不含端口）。
-// 批量扫描时由调用方预解析一次，避免每 IP 重复 url.Parse。
+// scanIPWithSNI 对指定 IP 进行探测：sni 为已预解析的纯域名（不含端口），
+// 由调用方（RunScanPool）预解析一次，避免每 IP 重复 url.Parse。
 func scanIPWithSNI(ctx context.Context, ip string, sni string, timeout time.Duration, latency int64) types.FinalResult {
-	network := "tcp"
-	if strings.Contains(ip, ":") {
-		network = "tcp6"
-	}
+	network := scanNetwork(ip)
 
 	start := time.Now()
 
@@ -86,12 +84,6 @@ func scanIPWithSNI(ctx context.Context, ip string, sni string, timeout time.Dura
 	}
 }
 
-// SpeedResult 存储测速结果
-type SpeedResult struct {
-	IP    string
-	Speed float64 // 单位: MB/s
-}
-
 // ErrFirstByteTimeout 看门狗因 firstByteTimeout 内未收到首字节而取消测速时返回的哨兵错误。
 // RunDeepTest 识别后应静默跳过，避免与看门狗已打印的“首字节超时，跳过”重复/矛盾。
 var ErrFirstByteTimeout = errors.New("首字节超时，跳过")
@@ -128,6 +120,10 @@ func speedDialTimeout(timeout time.Duration) time.Duration {
 // TLS SNI 设为目标域名（证书按 SNI 匹配，不跳过校验，避免 MITM），
 // 拨号目标由请求 URL 的主机决定（调用方把 URL 主机设为测速 IP:443）。
 //
+// 代理策略：有意直连（不设置 Proxy，也不读 HTTP_PROXY/HTTPS_PROXY，
+// 与 utils 下载客户端不同）。测速衡量的是本地到 CF 测速 IP 的直连线路
+// 质量；若经代理，测得的是代理的带宽/延迟，结果会失真。
+//
 // 同一批测速（RunDeepTest）可共享一个 Transport：连接池按 URL 主机
 // （即各测速 IP）分键，不会跨 IP 复用连接；相比每 IP 新建 Transport，
 // 省去重复的传输层构造开销（P1 优化）。transport 的生命周期由调用方
@@ -152,30 +148,11 @@ func newSpeedTransport(hostDomain string, dialTimeout time.Duration) *http.Trans
 	}
 }
 
-// TestSpeed 对指定 IP 进行下载测速。
-// 导出入口：每次调用解析一次 domain 并自建 Transport。批量场景
-// （RunDeepTest）应预解析后调用 testSpeed 并共享 Transport
-// （P1/P2 优化）。
-func TestSpeed(parentCtx context.Context, ip string, domain string, timeout time.Duration, l types.Logger) (float64, error) {
-	// 修正 domain 参数，统一为 https URL（去掉端口）与纯主机名
-	u, hostDomain, err := parseHostURL(domain)
-	if err != nil {
-		return 0, fmt.Errorf("无效的域名 %q: %w", domain, err)
-	}
-
-	// 拨号超时随测速总时长缩放（取一半），不能固定 5s：
-	// 配置较小时拨号会拖慢整体超时，配置较大时又过早放弃连接。
-	// 这里只约束 TCP 拨号，TLS 握手与首字节仍由请求 ctx 兜底。
-	transport := newSpeedTransport(hostDomain, speedDialTimeout(timeout))
-	// 测速返回前关闭空闲连接，防止文件描述符泄漏
-	defer transport.CloseIdleConnections()
-
-	return testSpeed(parentCtx, ip, u, hostDomain, timeout, l, transport)
-}
-
-// testSpeed 是 TestSpeed 的内部实现：u/hostDomain 已由调用方预解析，
-// transport 可跨多次调用共享（连接池按 URL 主机分键，见 newSpeedTransport）。
-func testSpeed(parentCtx context.Context, ip string, u *url.URL, hostDomain string, timeout time.Duration, l types.Logger, transport *http.Transport) (float64, error) {
+// testSpeed 对指定 IP 进行下载测速：u/hostDomain 已由调用方（RunDeepTest）
+// 预解析，transport 可跨多次调用共享（连接池按 URL 主机分键，见 newSpeedTransport）。
+// 返回测速速度与下载耗时（供调用方并入成功日志单行输出，避免每 IP 单独打印
+// 耗时日志在并发 worker 下交错刷屏）。
+func testSpeed(parentCtx context.Context, ip string, u *url.URL, hostDomain string, timeout time.Duration, l types.Logger, transport *http.Transport) (float64, time.Duration, error) {
 	client := &http.Client{
 		Transport: transport,
 		Timeout:   timeout + speedClientTimeoutBuffer, // 测速超时稍长一点
@@ -189,7 +166,7 @@ func testSpeed(parentCtx context.Context, ip string, u *url.URL, hostDomain stri
 	reqURL.Host = net.JoinHostPort(ip, "443")
 	req, err := http.NewRequest("GET", reqURL.String(), nil)
 	if err != nil {
-		return 0, fmt.Errorf("构造请求失败: %w", err)
+		return 0, 0, fmt.Errorf("构造请求失败: %w", err)
 	}
 	// 必须手动指定 Host，这要和你的域名完全一致
 	req.Host = hostDomain
@@ -205,7 +182,7 @@ func testSpeed(parentCtx context.Context, ip string, u *url.URL, hostDomain stri
 	if err != nil {
 		// 情况 A：连接阶段就超时了，或者网络根本不通
 		// 此时 resp 是 nil，直接返回 0，不需要 Close
-		return 0, err
+		return 0, 0, err
 	}
 
 	defer resp.Body.Close()
@@ -213,7 +190,7 @@ func testSpeed(parentCtx context.Context, ip string, u *url.URL, hostDomain stri
 	// 检查 HTTP 状态码：非 2xx（如 403/404/502 错误页）的响应体不能计入测速，
 	// 否则较大的错误页会把不可用 IP 的测速结果虚增到阈值之上
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return 0, fmt.Errorf("测速请求返回非 2xx 状态码: %d %s", resp.StatusCode, resp.Status)
+		return 0, 0, fmt.Errorf("测速请求返回非 2xx 状态码: %d %s", resp.StatusCode, resp.Status)
 	}
 
 	// 设置一个标记，用于判断是否已经成功接收到首字节
@@ -265,9 +242,9 @@ func testSpeed(parentCtx context.Context, ip string, u *url.URL, hostDomain stri
 		case <-ctx.Done():
 			resp.Body.Close() // 强制关闭连接
 			if watchdogFired.Load() {
-				return 0, ErrFirstByteTimeout
+				return 0, 0, ErrFirstByteTimeout
 			}
-			return 0, ctx.Err()
+			return 0, 0, ctx.Err()
 		default:
 		}
 		n, readErr := resp.Body.Read(buffer)
@@ -296,7 +273,7 @@ func testSpeed(parentCtx context.Context, ip string, u *url.URL, hostDomain stri
 		if readErr != nil {
 			// 看门狗已杀掉该连接：返回哨兵错误，由 RunDeepTest 静默跳过
 			if watchdogFired.Load() {
-				return 0, ErrFirstByteTimeout
+				return 0, 0, ErrFirstByteTimeout
 			}
 			// 情况 B：读取过程中时间到了（context deadline exceeded）或正常 EOF
 			// 这是正常的，我们跳出循环去计算已经下载了多少
@@ -304,22 +281,22 @@ func testSpeed(parentCtx context.Context, ip string, u *url.URL, hostDomain stri
 				break
 			}
 			// 如果是其他真实的读取错误，才返回 error
-			return 0, readErr
+			return 0, 0, readErr
 		}
 	}
 
 	// 使用真正下载所耗费的时间来计算，这样结果最准
 	if !downloadStarted {
 		// 没有收到任何字节，无法计算速度
-		return 0, fmt.Errorf("测速数据不足")
+		return 0, 0, fmt.Errorf("测速数据不足")
 	}
-	actualDuration := time.Since(downloadStart).Seconds()
-	l.WriteLog(fmt.Sprintf("下载耗费时间: %.2f 秒 ", actualDuration))
+	elapsed := time.Since(downloadStart)
+	actualDuration := elapsed.Seconds()
 	if actualDuration <= 0 || downloadedBytes == 0 {
-		return 0, fmt.Errorf("测速数据不足")
+		return 0, 0, fmt.Errorf("测速数据不足")
 	}
 
 	// 公式：字节 / 1024 / 1024 / 秒
 	MBs := (float64(downloadedBytes)) / (1024 * 1024) / actualDuration
-	return MBs, nil
+	return MBs, elapsed, nil
 }

@@ -4,9 +4,26 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"testing"
+	"time"
 )
+
+// LockSupported 必须与平台的实际锁能力一致：Unix（flock 可用）为 true，
+// Windows（flock 不可用，退化为 no-op）为 false。调用方据此识别锁不受
+// 支持的平台并提示用户避免并发运行多实例。
+func TestLockSupportedMatchesPlatform(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		if LockSupported {
+			t.Error("Windows 上 LockSupported 应为 false（flock 不可用，退化为 no-op）")
+		}
+		return
+	}
+	if !LockSupported {
+		t.Error("Unix 上 LockSupported 应为 true（flock 可用）")
+	}
+}
 
 func TestWriteFileAtomicWritesContent(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "sub", "result.json")
@@ -71,25 +88,7 @@ func TestWriteFileAtomicPreservesExistingMode(t *testing.T) {
 	}
 }
 
-func TestWithFileLockRunsFnAndPropagatesError(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "data.json")
-
-	sentinel := errors.New("boom")
-	err := WithFileLock(path, func() error { return sentinel })
-	if !errors.Is(err, sentinel) {
-		t.Errorf("错误 = %v, want %v（fn 的错误应原样返回）", err, sentinel)
-	}
-
-	// fn 正常返回时错误应为 nil，且锁文件被创建（有意保留）
-	if err := WithFileLock(path, func() error { return nil }); err != nil {
-		t.Fatalf("正常路径失败: %v", err)
-	}
-	if _, statErr := os.Stat(path + ".lock"); statErr != nil {
-		t.Errorf("锁文件未创建: %v", statErr)
-	}
-}
-
-func TestWithFileLockSerializesConcurrentFn(t *testing.T) {
+func TestWithFileLockTimeoutSerializesConcurrentFn(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "data.json")
 
 	// 同一进程内两个 goroutine 各自打开锁文件（独立 fd），flock 仍互斥：
@@ -101,7 +100,7 @@ func TestWithFileLockSerializesConcurrentFn(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if err := WithFileLock(path, func() error {
+			if err := WithFileLockTimeout(path, 5*time.Second, func() error {
 				mu.Lock()
 				count++
 				mu.Unlock()
@@ -117,14 +116,32 @@ func TestWithFileLockSerializesConcurrentFn(t *testing.T) {
 	}
 }
 
-func TestWithFileLockFailsOnUnusablePath(t *testing.T) {
+func TestWithFileLockTimeoutFailsOnUnusablePath(t *testing.T) {
 	// 锁文件路径落在普通文件之下（ENOTDIR）：应返回错误而非 panic
 	dir := t.TempDir()
 	blocker := filepath.Join(dir, "blocker")
 	if err := os.WriteFile(blocker, []byte("x"), 0644); err != nil {
 		t.Fatal(err)
 	}
-	if err := WithFileLock(filepath.Join(blocker, "data.json"), func() error { return nil }); err == nil {
+	if err := WithFileLockTimeout(filepath.Join(blocker, "data.json"), time.Second, func() error { return nil }); err == nil {
 		t.Fatal("期望锁文件创建失败，实际返回 nil")
+	}
+}
+
+// WithFileLockTimeout 在锁空闲时执行 fn 并原样传播其错误。
+func TestWithFileLockTimeoutRunsFnWhenLockFree(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "data.json")
+
+	sentinel := errors.New("boom")
+	err := WithFileLockTimeout(path, time.Second, func() error { return sentinel })
+	if !errors.Is(err, sentinel) {
+		t.Errorf("错误 = %v, want %v（fn 的错误应原样返回）", err, sentinel)
+	}
+
+	if err := WithFileLockTimeout(path, time.Second, func() error { return nil }); err != nil {
+		t.Fatalf("正常路径失败: %v", err)
+	}
+	if _, statErr := os.Stat(path + ".lock"); statErr != nil {
+		t.Errorf("锁文件未创建: %v", statErr)
 	}
 }

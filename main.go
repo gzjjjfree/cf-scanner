@@ -9,19 +9,20 @@ import (
 )
 
 func main() {
-	if len(os.Args) == 1 {
+	if len(os.Args) == 1 && runtime.GOOS == "windows" {
 		fmt.Println("\n[提示] 终端已就绪。")
 		fmt.Println(usageHint())
 
-		// 判断操作系统
-		if runtime.GOOS == "windows" {
-			if err := launchHelpWindow(); err != nil {
-				fmt.Println("启动终端失败:", err)
-			}
-			return // 退出父进程，让子进程（CMD）接管
+		if err := launchHelpWindow(); err != nil {
+			fmt.Println("启动终端失败:", err)
 		}
+		// launchHelpWindow 用 cmd /K 打开帮助窗口（窗口保留以便阅读帮助），
+		// 内部 cmd.Run() 会阻塞到用户关闭该窗口后才返回，随后父进程退出。
+		return
 	}
 
+	// 非 Windows 无参数时直接交给 cobra 打印帮助，避免自定义提示与
+	// cobra help 两段帮助信息叠加冗余。
 	cmd.Execute()
 }
 

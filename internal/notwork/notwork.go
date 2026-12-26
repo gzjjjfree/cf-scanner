@@ -2,7 +2,7 @@
 //
 // 黑名单条目会记录被标记失效的时间，超过 TTL 后自动失效；
 // 同时限制最大条数，超出时淘汰最旧条目。写入通过临时文件 + 原子重命名，
-// 并在进程内加互斥锁 + 跨进程文件锁（fileutil.WithFileLock），避免
+// 并在进程内加互斥锁 + 跨进程文件锁（fileutil.WithFileLockTimeout），避免
 // 并发写入互相覆盖或产生不完整的文件。
 package notwork
 
@@ -83,17 +83,26 @@ func Load(path string, now time.Time) (map[string]time.Time, error) {
 	return valid, nil
 }
 
+// addLockTimeout 是 Add 等待跨进程文件锁的有界超时：另一进程持锁卡死时
+// 不再无限阻塞（扫描收尾 SaveNotWork 会随之无限挂起），超时后放弃本次
+// 写入并返回错误——调用方记日志后继续，notwork.json 保持旧内容不变。
+const addLockTimeout = 10 * time.Second
+
 // Add 将 IP 加入黑名单，清理过期/无时间戳条目，并限制条数上限。
 // 已存在且未过期的 IP 不会更新记录时间（避免持续失败导致条目永不过期）。
 // 返回新增条数、清理/淘汰条数和最终条数。
 //
-// 读-改-写受两层锁保护：进程内 mu（同进程并发）+ fileutil.WithFileLock
+// 读-改-写受两层锁保护：进程内 mu（同进程并发）+ fileutil.WithFileLockTimeout
 // 的跨进程 flock（多实例同时写同一文件），防止 notwork.json 被并发写坏。
+// 文件锁为有界等待（addLockTimeout）：另一进程持锁卡死时本函数在超时后
+// 返回错误，而不是无限挂起扫描收尾流程。
+// 注意：Windows 上跨进程 flock 不可用（fileutil.LockSupported 为 false，
+// 退化为 no-op），仅进程内 mu 生效，多实例并发写仍不安全。
 func Add(path string, addrs []string, now time.Time) (added, pruned, total int, err error) {
 	mu.Lock()
 	defer mu.Unlock()
 
-	lockErr := fileutil.WithFileLock(path, func() error {
+	lockErr := fileutil.WithFileLockTimeout(path, addLockTimeout, func() error {
 		var innerErr error
 		added, pruned, total, innerErr = addEntries(path, addrs, now)
 		return innerErr
@@ -216,7 +225,13 @@ func write(path string, entries []Entry) error {
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	if err := os.Chmod(tmpName, 0644); err != nil {
+	// 保留目标文件现有权限（与 fileutil.WriteFileAtomic 策略一致）；
+	// 目标不存在时回退 0644。
+	mode := os.FileMode(0644)
+	if info, statErr := os.Stat(path); statErr == nil {
+		mode = info.Mode().Perm()
+	}
+	if err := os.Chmod(tmpName, mode); err != nil {
 		return err
 	}
 	if err := os.Rename(tmpName, path); err != nil {

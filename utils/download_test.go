@@ -26,12 +26,22 @@ func newTestLogger() types.Logger {
 	return &testLogger{}
 }
 
+// allowTestHTTPScheme 允许测试用本地 httptest 服务器（http://）作为初始
+// 下载 URL。downloadAllowedSchemes 默认仅 https，此 helper 仅在测试期间
+// 追加 "http"，t.Cleanup 时移除，不影响其他测试与生产默认值。
+func allowTestHTTPScheme(t *testing.T) {
+	t.Helper()
+	downloadAllowedSchemes["http"] = true
+	t.Cleanup(func() { delete(downloadAllowedSchemes, "http") })
+}
+
 // 校验和不匹配时必须报错，且不得留下目标文件
 func TestDownloadVerifiedExecutableChecksumMismatch(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte("hello world"))
 	}))
 	defer srv.Close()
+	allowTestHTTPScheme(t)
 
 	dir := t.TempDir()
 	target := filepath.Join(dir, "v5-result-test")
@@ -79,6 +89,7 @@ func TestDownloadVerifiedExecutableSuccess(t *testing.T) {
 		_, _ = w.Write([]byte("hello world"))
 	}))
 	defer srv.Close()
+	allowTestHTTPScheme(t)
 
 	dir := t.TempDir()
 	target := filepath.Join(dir, "v5-result-test")
@@ -111,6 +122,7 @@ func TestDownloadVerifiedExecutableAcceptsPrefixedUppercaseDigest(t *testing.T) 
 		_, _ = w.Write([]byte("hello world"))
 	}))
 	defer srv.Close()
+	allowTestHTTPScheme(t)
 
 	dir := t.TempDir()
 	target := filepath.Join(dir, "v5-result-test")
@@ -134,6 +146,7 @@ func TestDownloadFileNoChecksum(t *testing.T) {
 		_, _ = w.Write([]byte("ip list"))
 	}))
 	defer srv.Close()
+	allowTestHTTPScheme(t)
 
 	dir := t.TempDir()
 	target := filepath.Join(dir, "ip.txt")
@@ -237,6 +250,16 @@ func TestGetDownloadURLEscapesTag(t *testing.T) {
 	}
 }
 
+// repoSlug 含 "." / ".." 成分时必须显式拒绝（url.PathEscape 不转义它们，
+// 会改变 URL 路径结构）；拒绝发生在发起 HTTP 请求之前，无需网络。
+func TestFetchGitHubAssetDigestRejectsDotSegments(t *testing.T) {
+	for _, slug := range []string{"..", "owner/..", "../repo", "owner/./repo", "a..b/..c"} {
+		if _, err := FetchGitHubAssetDigest(context.Background(), slug, "v1.0", "asset"); err == nil {
+			t.Fatalf("repoSlug %q 应被拒绝", slug)
+		}
+	}
+}
+
 // 重定向策略：次数上限、强制 https、host 白名单
 func TestCheckDownloadRedirect(t *testing.T) {
 	mkReq := func(t *testing.T, rawURL string) *http.Request {
@@ -283,6 +306,7 @@ func TestDownloadToFileRejectsRedirectToNonAllowlistedHost(t *testing.T) {
 		http.Redirect(w, r, target.URL+"/x", http.StatusFound)
 	}))
 	defer srv.Close()
+	allowTestHTTPScheme(t)
 
 	dir := t.TempDir()
 	path := filepath.Join(dir, "f")
@@ -291,5 +315,26 @@ func TestDownloadToFileRejectsRedirectToNonAllowlistedHost(t *testing.T) {
 	}
 	if _, statErr := os.Stat(path); !os.IsNotExist(statErr) {
 		t.Fatalf("重定向被拒后目标文件不应存在，实际 stat err = %v", statErr)
+	}
+}
+
+// 初始 URL 协议校验：默认仅允许 https，http/其他协议/无协议/非法 URL
+// 必须在发起请求前被拒绝（防中间人篡改明文下载）。
+func TestDownloadToFileRejectsNonHTTPSScheme(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "f")
+	cases := []string{
+		"http://example.com/ip.txt",
+		"ftp://example.com/ip.txt",
+		"example.com/ip.txt", // 无协议
+		"http://[::1",        // 非法 URL
+	}
+	for _, raw := range cases {
+		if err := DownloadFile(context.Background(), raw, path, newTestLogger()); err == nil {
+			t.Fatalf("URL %q 应被拒绝（仅允许 https）", raw)
+		}
+		if _, statErr := os.Stat(path); !os.IsNotExist(statErr) {
+			t.Fatalf("URL %q 被拒后目标文件不应存在", raw)
+		}
 	}
 }

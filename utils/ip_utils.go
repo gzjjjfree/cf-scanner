@@ -6,7 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"math"
+	"io"
 	"math/big"
 	"math/rand/v2"
 	"net"
@@ -41,24 +41,30 @@ var downloadIPListFile ipListDownloader = func(ctx context.Context, url, filenam
 
 // ParseIP 读取 IPv4 地址列表文件（每行 CIDR/单 IP，或 JSON 格式）；
 // 文件不存在时自动下载 Cloudflare 官方 IPv4 列表（IPv4ListURL）到该路径后重新读取。
+// 自动下载且 expectedSHA256 为空（fail-open 默认）时，会输出"未校验"醒目告警。
+// testCount 为每段抽样目标：内部钳制到 [1, 5000]（≤0 回退默认 500，
+// >5000 钳制为 5000 并告警），直接调用方传超大值也不会物化大段。
 // blacklistPath 为黑名单文件路径（--blacklist-path）：非空时读取并过滤其中的
 // 失效 IP；空串（默认）时黑名单功能关闭——不读取、不过滤、损坏文件也不中止。
 // error 非 nil 表示读取/下载/黑名单等基础性失败（原因已通过 logger 输出），
 // 此时返回 nil/0；error 为 nil 且返回 0 个 IP 表示文件本身没有可扫描条目
 // （为空/条目全部无效/全部被黑名单过滤），调用方可据此区分两类消息。
 func ParseIP(ctx context.Context, ipFile string, testCount int, expectedSHA256 string, blacklistPath string, l types.Logger) ([][]string, int, error) {
-	return parseIP(ctx, ipFile, testCount, expectedSHA256, IPv4ListURL, blacklistPath, l)
+	return parseIP(ctx, ipFile, testCount, expectedSHA256, IPv4ListURL, blacklistPath, "ip-list-sha256", l)
 }
 
 // ParseIP6 读取 IPv6 地址列表文件；文件不存在时自动下载 Cloudflare
 // 官方 IPv6 列表（IPv6ListURL）到该路径后重新读取。
+// 自动下载且 expectedSHA256 为空（fail-open 默认）时，会输出"未校验"醒目告警。
 // 条目支持 IPv6 CIDR、单个 IPv6 地址及 JSON 格式，语义与 ParseIP 一致
-// （含 blacklistPath 黑名单开关语义）。
+// （含 testCount 钳制与 blacklistPath 黑名单开关语义）。
 func ParseIP6(ctx context.Context, ipFile string, testCount int, expectedSHA256 string, blacklistPath string, l types.Logger) ([][]string, int, error) {
-	return parseIP(ctx, ipFile, testCount, expectedSHA256, IPv6ListURL, blacklistPath, l)
+	return parseIP(ctx, ipFile, testCount, expectedSHA256, IPv6ListURL, blacklistPath, "ipv6-list-sha256", l)
 }
 
-func parseIP(ctx context.Context, ipFile string, testCount int, expectedSHA256, downloadURL, blacklistPath string, l types.Logger) ([][]string, int, error) {
+// shaFlag 是对应的 CLI 摘要 flag 名（ip-list-sha256 / ipv6-list-sha256），
+// 仅用于"未校验"醒目提示中告知用户可固定的选项。
+func parseIP(ctx context.Context, ipFile string, testCount int, expectedSHA256, downloadURL, blacklistPath, shaFlag string, l types.Logger) ([][]string, int, error) {
 	// --- 读取黑名单（blacklistPath 为空时跳过：不读取、不过滤、不因损坏中止） ---
 	// 启用时黑名单读取失败必须中止：若退化为空黑名单继续扫描，
 	// 用户会以为过滤生效，实际已标记失效的 IP 全部被重新扫描。
@@ -97,11 +103,17 @@ func parseIP(ctx context.Context, ipFile string, testCount int, expectedSHA256, 
 		if derr != nil {
 			// 用哨兵错误判定校验失败分支，不依赖 download.go 的错误文案字面量
 			if wantDigest != "" && errors.Is(derr, ErrChecksumMismatch) {
-				l.WriteLog(fmt.Sprintf("IP 文件 SHA256 校验失败，已丢弃新下载且未写入 %s：%v\n请确认 --ip-list-sha256 是否正确；如 Cloudflare 已更新列表，请先自行下载并确认内容后再设置新的摘要\n", ipFile, derr))
+				l.WriteLog(fmt.Sprintf("IP 文件 SHA256 校验失败，已丢弃新下载且未写入 %s：%v\n请确认 --%s 是否正确；如 Cloudflare 已更新列表，请先自行下载并确认内容后再设置新的摘要\n", ipFile, derr, shaFlag))
 			} else {
 				l.WriteLog(fmt.Sprintf("无法下载 IP 文件: %v\n请多尝试几次或自行下载: %s\n目标路径: %s", derr, downloadURL, ipFile))
 			}
 			return nil, 0, fmt.Errorf("无法下载 IP 文件: %w", derr)
+		}
+		if wantDigest == "" {
+			// fail-open 默认（未固定摘要）下的醒目提示：自动下载的列表未经
+			// 完整性校验直接用于扫描，结果文件可能流入用户的代理配置。
+			// 与 v5 可执行文件的 fail-closed 不对称，此处以显式告警弥合信息差。
+			l.WriteLog(fmt.Sprintf("\n⚠️⚠️ 警告：IP 列表 %s 为自动下载，未进行 SHA256 完整性校验（未提供 --%s）。\n    未经校验的列表内容将直接用于扫描，扫描结果可能写入代理配置；如需固定校验，请提供官方摘要（--%s <sha256>）后重试。\n\n", ipFile, shaFlag, shaFlag))
 		}
 		cidrList, isJSONInput, err = ReadLines(ipFile)
 		if err != nil {
@@ -128,6 +140,13 @@ func parseIP(ctx context.Context, ipFile string, testCount int, expectedSHA256, 
 // 时回退的默认抽样数，与 ScanConfig.Check() 的 TestNum 默认值一致。
 const defaultSampleCount = 500
 
+// maxSampleTarget 是 buildIPGroups 对 testCount 的抽样上限兜底，与
+// ScanConfig.Check() 的 TestNum 上限一致：CLI 入口经 Check() 保证
+// testCount ∈ [1, 5000]，但 ParseIP/ParseIP6/buildIPGroups 是导出 API，
+// 直接调用方可能传超大值——钳制到上限并告警，防止 expandSpan 以过大
+// target 物化大段（如 /8 配 target=10^7 会物化上千万个 IP）。
+const maxSampleTarget = 5000
+
 // buildIPGroups 逐条解析 CIDR/IP 并按需取样。
 // 格式错误的条目会记录日志并收集到 invalidEntries 中，确保不会被静默跳过。
 // 大段不再全量展开：先把条目解析为可用 IP 区间（parseIPSpan，O(1)），
@@ -138,6 +157,15 @@ const defaultSampleCount = 500
 func buildIPGroups(cidrList []string, isJSONInput bool, testCount int, blacklist map[string]struct{}, useBlacklist bool, l types.Logger) ([][]string, int, []string) {
 	var ipGroups [][]string
 	var invalidEntries []string
+
+	// 上限兜底：CLI 入口经 ScanConfig.Check() 保证 testCount ∈ [1, 5000]，
+	// 但本函数是导出 API（ParseIP/ParseIP6）的内部实现，直接调用方可能传
+	// 超大值——钳制到 maxSampleTarget 并告警，防止 expandSpan 以过大 target
+	// 物化大段（如 /8 配 target=10^7 会物化上千万个 IP，OOM）。
+	if testCount > maxSampleTarget {
+		l.WriteLog(fmt.Sprintf("抽样数 %d 超过上限 %d，已钳制为 %d\n", testCount, maxSampleTarget, maxSampleTarget))
+		testCount = maxSampleTarget
+	}
 
 	// testCount <= 0（直接调用兼容分支；CLI 入口经 ScanConfig.Check() 保证
 	// testCount ∈ [1, 5000]）：不再全量物化——大段（如 /8）会物化上千万个
@@ -161,7 +189,7 @@ func buildIPGroups(cidrList []string, isJSONInput bool, testCount int, blacklist
 		}
 
 		var group []string
-		if span.count <= target {
+		if span.count.Cmp(big.NewInt(int64(target))) <= 0 {
 			// 区间不超过抽样目标：全部展开（数量 ≤ testCount，内存可控），
 			// 保持原有"先过滤黑名单、再全量测试"的语义
 			group = filterBlacklist(expandSpan(span), blacklist)
@@ -220,16 +248,40 @@ func readBlacklist(filename string) (map[string]struct{}, error) {
 	return blacklist, nil
 }
 
-// readLines 从文件中读取所有行
+// maxIPListFileSize 是 IP 输入文件的大小上限（1 MB）。ReadLines 需要把整个
+// 文件读入内存再解析（原始字节 + 字符串转换 + 行切片，存在多份全量内存
+// 占用）；Cloudflare 官方列表仅数百字节，用户自定义列表通常远小于 1 MB——
+// 超限说明文件异常，直接拒绝并提示拆分，防止超大文件耗尽内存。
+const maxIPListFileSize = 1 << 20 // 1 MB
+
+// readLines 从文件中读取所有行。文件大小受 maxIPListFileSize（1 MB）限制：
+// 用 LimitReader 封顶读取量（多读 1 字节用于判定超限），即使文件在打开后
+// 增长也不会造成无界内存占用。
 func ReadLines(path string) ([]string, bool, error) {
-	content, err := os.ReadFile(path)
+	f, err := os.Open(path)
 	if err != nil {
 		return nil, false, err
+	}
+	defer f.Close()
+
+	content, err := io.ReadAll(io.LimitReader(f, maxIPListFileSize+1))
+	if err != nil {
+		return nil, false, err
+	}
+	if int64(len(content)) > maxIPListFileSize {
+		return nil, false, fmt.Errorf("IP 文件 %s 超过大小上限 %d 字节（1 MB），请拆分文件或减少条目", path, maxIPListFileSize)
 	}
 
 	trimmed := strings.TrimSpace(string(content))
 	isJSON := strings.HasPrefix(trimmed, "[")
 	var ips []string
+
+	// 以 { 开头：疑似手工编辑的 JSON 对象格式（如 {"address": ...}）。
+	// 若落入逐行文本解析，每一行都会报"格式无效"，错误信息不指向真正原因；
+	// 此处直接给出明确错误，指向"仅支持 JSON 数组"。
+	if strings.HasPrefix(trimmed, "{") {
+		return nil, false, fmt.Errorf("文件以 \"{\" 开头，疑似 JSON 对象格式，仅支持 JSON 数组（如 [{\"address\": \"1.2.3.4\"}]），请检查文件内容")
+	}
 
 	// --- 逻辑判断：如果是 JSON 格式 ---
 	// 以 [ 开头但反序列化失败时必须返回明确错误，绝不能静默降级为逐行文本解析：
@@ -258,24 +310,40 @@ func ReadLines(path string) ([]string, bool, error) {
 	return ips, false, scanner.Err()
 }
 
+// maxParseCIDRExpansion 是 ParseCIDR 允许物化的最大地址数（65536 个 IP
+// 字符串约几 MB，内存可控）；超过该阈值的网段必须走区间化抽样，
+// 防止未来调用方误用导出 API 物化 /8 这类大段导致 OOM。
+const maxParseCIDRExpansion = 65536
+
 // ParseCIDR 将网段（如 1.1.1.0/24）解析为具体的 IP 列表。
 // 注意：该函数会物化整个网段，仅适用于小段；扫描主路径（buildIPGroups）
 // 已改为区间化抽样（parseIPSpan + sampleRange），不再调用它，
 // 避免 /8 这类大段全量展开（上千万个 IP 字符串，数百 MB 内存 + 长时间 GC 停顿）。
+// 数量守卫：网段可用地址数超过 maxParseCIDRExpansion 时返回错误而非物化。
+//
+// Deprecated: 该导出 API 会全量物化网段，仅保留给既有调用方兼容使用；
+// 新代码应对网段做区间化抽样（parseIPSpan + sampleRange 模式），
+// 大段一律不得调用本函数。
 func ParseCIDR(cidr string) ([]string, error) {
 	span, err := parseIPSpan(cidr)
 	if err != nil {
 		return nil, err
+	}
+	if span.count.Cmp(big.NewInt(maxParseCIDRExpansion)) > 0 {
+		return nil, fmt.Errorf("网段 %s 可用地址数 %s 超过物化上限 %d：大段必须走区间化抽样（parseIPSpan + sampleRange），不得全量展开", cidr, span.count, maxParseCIDRExpansion)
 	}
 	return expandSpan(span), nil
 }
 
 // ipSpan 表示一个条目（单个 IP 或 CIDR 网段）剔除网络地址与广播地址后的
 // 可用 IP 区间 [first, last]（闭区间）。
+// count 用 big.Int 精确表示：IPv6 /32 这类网段的地址数可达 2^96，
+// 远超 uint64 表示范围——若封顶为 MaxUint64，抽样将只覆盖网段开头
+// 约一个 /64 的范围（见 sampleRange 的 big.Int 偏移实现）。
 type ipSpan struct {
 	first net.IP
 	last  net.IP
-	count uint64 // 区间内地址数量；超出 uint64 表示范围时封顶为 math.MaxUint64（仅超大 IPv6 段）
+	count *big.Int // 区间内地址数量（精确值，不封顶）
 }
 
 // parseIPSpan 将单个条目解析为可用 IP 区间，不展开整个网段。
@@ -291,7 +359,7 @@ func parseIPSpan(cidr string) (ipSpan, error) {
 		if ip == nil {
 			return ipSpan{}, fmt.Errorf("无效格式")
 		}
-		return ipSpan{first: ip, last: ip, count: 1}, nil
+		return ipSpan{first: ip, last: ip, count: big.NewInt(1)}, nil
 	}
 
 	ip, ipnet, err := net.ParseCIDR(cidr)
@@ -311,53 +379,68 @@ func parseIPSpan(cidr string) (ipSpan, error) {
 	}
 
 	blockCount := ipCount(network, last)
-	if blockCount > 2 {
+	two := big.NewInt(2)
+	if blockCount.Cmp(two) > 0 {
 		// 剔除网络地址与广播地址（与旧 ParseCIDR 的 ips[1:len-1] 一致；
 		// /31 恰 2 个地址不进此分支，保留两端，见函数注释）
-		first, _ := addIPOffset(network, 1)
-		usableLast, _ := addIPOffset(network, blockCount-2)
-		return ipSpan{first: first, last: usableLast, count: blockCount - 2}, nil
+		first, _ := addIPBigOffset(network, big.NewInt(1))
+		usableLast, _ := addIPBigOffset(network, new(big.Int).Sub(blockCount, two))
+		return ipSpan{first: first, last: usableLast, count: new(big.Int).Sub(blockCount, two)}, nil
 	}
 	return ipSpan{first: network, last: last, count: blockCount}, nil
 }
 
-// ipCount 计算闭区间 [first, last] 内的地址数量。
-// 超出 uint64 表示范围时封顶为 math.MaxUint64（仅可能出现在超大 IPv6 段，
-// 封顶只影响抽样步长的精度，不影响正确性）。
-func ipCount(first, last net.IP) uint64 {
+// ipCount 计算闭区间 [first, last] 内的地址数量（big.Int 精确值，
+// 不封顶——IPv6 /32 这类网段的地址数可达 2^96，远超 uint64）。
+func ipCount(first, last net.IP) *big.Int {
 	f := new(big.Int).SetBytes(first.To16())
 	l := new(big.Int).SetBytes(last.To16())
 	n := new(big.Int).Sub(l, f)
-	n.Add(n, big.NewInt(1))
-	if !n.IsUint64() {
-		return math.MaxUint64
-	}
-	return n.Uint64()
+	return n.Add(n, big.NewInt(1))
 }
 
-// addIPOffset 返回 ip+offset 的副本；若结果溢出 ip 的位宽则返回 ok=false。
-func addIPOffset(ip net.IP, offset uint64) (net.IP, bool) {
+// addIPBigOffset 返回 ip+offset 的副本；若结果溢出 ip 的位宽则返回 ok=false。
+// offset 用 big.Int 表示，支持超大 IPv6 网段（偏移可达 2^96 级别）。
+// 注意用 ip 原始字节（4 字节 IPv4 或 16 字节 IPv6）计算数值，
+// 不能用 To16()——IPv4 CIDR 的 network 是 4 字节形式，To16() 会展开成
+// IPv4-mapped 的 16 字节（数值含 ::ffff: 前缀），与 len(ip)*8 的位宽校验不匹配。
+func addIPBigOffset(ip net.IP, offset *big.Int) (net.IP, bool) {
+	v := new(big.Int).SetBytes(ip)
+	v.Add(v, offset)
+	if v.BitLen() > len(ip)*8 {
+		return nil, false
+	}
 	out := make(net.IP, len(ip))
-	copy(out, ip)
-	carry := offset
-	for j := len(out) - 1; j >= 0 && carry > 0; j-- {
-		v := uint64(out[j]) + carry
-		out[j] = byte(v)
-		carry = v >> 8
-	}
-	return out, carry == 0
+	v.FillBytes(out)
+	return out, true
 }
 
-// randomUint64Below 返回 [0, n) 内的均匀随机数（n ≥ 1），用拒绝采样消除取模偏差。
-func randomUint64Below(n uint64) uint64 {
-	if n <= 1 {
-		return 0
+// randomBigBelow 返回 [0, n) 内的均匀随机数（n ≥ 1），用拒绝采样消除取模偏差。
+// 支持 big.Int 量级的 n（IPv6 /32 网段的桶宽可达 2^96 级别，uint64 无法表示）。
+func randomBigBelow(n *big.Int) *big.Int {
+	one := big.NewInt(1)
+	if n.Cmp(one) <= 0 {
+		return new(big.Int)
 	}
-	limit := math.MaxUint64 - math.MaxUint64%n // ≤ MaxUint64 的最大 n 倍数
+	// byteLen 字节能表示的最大值 2^(byteLen*8)；拒绝 ≥ limit 的样本，
+	// 使 [0, limit) 内每个值等概率映射到 [0, n)。
+	byteLen := (n.BitLen() + 7) / 8
+	pow := new(big.Int).Lsh(one, uint(byteLen*8))
+	limit := pow.Sub(pow, new(big.Int).Mod(pow, n))
 	for {
-		v := rand.Uint64()
-		if v < limit {
-			return v % n
+		// 用 rand.Uint64() 分块填充 byteLen 字节的随机值：每块取高 8k 位，
+		// 从最高位块向低位块拼接（总位宽 = 8*byteLen）。
+		// 注意移位量是 8*k 而非 64——否则末块会把值撑到 64+8*(k-1)+… 位以上，
+		// 远超 pow，导致拒绝采样永不接受（死循环）。
+		v := new(big.Int)
+		for i := byteLen; i > 0; {
+			k := min(8, i)
+			i -= k
+			v.Lsh(v, uint(8*k))
+			v.Or(v, new(big.Int).SetUint64(rand.Uint64()>>uint(64-8*k)))
+		}
+		if v.Cmp(limit) < 0 {
+			return v.Mod(v, n)
 		}
 	}
 }
@@ -366,13 +449,25 @@ func randomUint64Below(n uint64) uint64 {
 // 仅用于小区间（数量不超过抽样目标）；大段禁止调用——
 // 那会物化上千万个 IP 字符串（数百 MB 内存 + 长时间 GC 停顿）。
 func expandSpan(span ipSpan) []string {
-	ips := make([]string, 0, min(span.count, 1<<16))
-	for i := uint64(0); i < span.count; i++ {
-		ip, ok := addIPOffset(span.first, i)
+	if span.count.Sign() <= 0 {
+		return nil
+	}
+	// 调用方保证 count ≤ 抽样目标（≤ 5000）或 ≤ maxParseCIDRExpansion（65536），
+	// 容量预分配取两者较小值即可；偏移用 big.Int 计算，避免超大段溢出。
+	capHint := int64(1 << 16)
+	if span.count.IsInt64() && span.count.Int64() < capHint {
+		capHint = span.count.Int64()
+	}
+	ips := make([]string, 0, capHint)
+	one := big.NewInt(1)
+	off := new(big.Int)
+	for off.Cmp(span.count) < 0 {
+		ip, ok := addIPBigOffset(span.first, off)
 		if !ok {
-			break // 理论不可达：i < count 保证不越过 last
+			break // 理论不可达：off < count 保证不越过 last
 		}
 		ips = append(ips, ip.String())
+		off.Add(off, one)
 	}
 	return ips
 }
@@ -398,30 +493,35 @@ const blacklistRetries = 5
 // 与旧 pickSamples 的随机步长语义一致（步长 = count/target，每个步长桶内
 // 随机取一点，总数为 ceil(count/step)，可能略多于 target），但全程 O(target)：
 // 大段（如 /8）不再物化上千万个 IP 字符串。
+// 偏移与步长全程用 big.Int 计算：IPv6 /32 这类网段地址数达 2^96，
+// uint64 偏移只能覆盖网段开头约一个 /64 的范围，big.Int 偏移保证
+// 抽样均匀覆盖整个网段。
 // 黑名单地址在桶内重试规避；重试耗尽则放弃该桶（宁缺毋滥，绝不放回黑名单 IP）。
 func sampleRange(span ipSpan, target int, blacklist map[string]struct{}) []string {
-	if span.count == 0 || target <= 0 {
+	if span.count.Sign() <= 0 || target <= 0 {
 		return nil
 	}
-	step := span.count / uint64(target)
-	if step < 1 {
-		step = 1
+	step := new(big.Int).Div(span.count, big.NewInt(int64(target)))
+	one := big.NewInt(1)
+	if step.Cmp(one) < 0 {
+		step = one
 	}
 
 	var sampled []string
-	for off := uint64(0); off < span.count; {
-		end := off + step
-		if end <= off || end > span.count { // end <= off：uint64 溢出；end > count：末桶不足一步
-			end = span.count
+	off := new(big.Int)
+	for off.Cmp(span.count) < 0 {
+		end := new(big.Int).Add(off, step)
+		if end.Cmp(span.count) > 0 { // 末桶不足一步
+			end.Set(span.count)
 		}
 
-		bucket := end - off
+		bucket := new(big.Int).Sub(end, off)
 		for retry := 0; retry < blacklistRetries; retry++ {
-			pick := off
-			if bucket > 1 {
-				pick = off + randomUint64Below(bucket)
+			pick := new(big.Int).Set(off)
+			if bucket.Cmp(one) > 0 {
+				pick.Add(off, randomBigBelow(bucket))
 			}
-			ip, ok := addIPOffset(span.first, pick)
+			ip, ok := addIPBigOffset(span.first, pick)
 			if !ok {
 				break // 理论不可达：pick < count 保证不越过 last
 			}
@@ -433,11 +533,7 @@ func sampleRange(span ipSpan, target int, blacklist map[string]struct{}) []strin
 			break
 		}
 
-		next := off + step
-		if next <= off {
-			break // uint64 溢出保护：仅封顶的超大 IPv6 区间可能触发
-		}
-		off = next
+		off.Add(off, step)
 	}
 	return sampled
 }

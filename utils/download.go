@@ -26,10 +26,16 @@ import (
 // 响应头分别设置超时，并带整体超时，避免对端挂起时请求永久卡死。
 // CheckRedirect 限制重定向策略（见 checkDownloadRedirect），防止重定向
 // 改变最终下载内容或形成重定向环。
+//
+// 代理策略：显式设置 Proxy: http.ProxyFromEnvironment，读取
+// HTTP_PROXY/HTTPS_PROXY/NO_PROXY 环境变量（与 githubAPIClient 的
+// http.DefaultTransport 行为一致）；未设置任何代理环境变量时
+// ProxyFromEnvironment 返回 nil，请求自动直连。
 var downloadClient = &http.Client{
 	Timeout:       10 * time.Minute,
 	CheckRedirect: checkDownloadRedirect,
 	Transport: &http.Transport{
+		Proxy:                 http.ProxyFromEnvironment,
 		DialContext:           (&net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
 		TLSHandshakeTimeout:   15 * time.Second,
 		ResponseHeaderTimeout: 30 * time.Second,
@@ -40,6 +46,15 @@ var downloadClient = &http.Client{
 
 // maxDownloadRedirects 是下载允许的最大重定向次数，防止重定向环。
 const maxDownloadRedirects = 5
+
+// downloadAllowedSchemes 是初始下载 URL 允许的协议集合。默认仅 https：
+// downloadToFile/DownloadFile/DownloadVerifiedExecutable 是导出 API，
+// 直接调用方可传 http:// URL，明文传输内容可被中间人篡改；重定向策略
+// （checkDownloadRedirect）只覆盖重定向目标，初始 URL 必须在此单独校验。
+// 测试可向该 map 追加 "http" 以使用本地 httptest 服务器。
+var downloadAllowedSchemes = map[string]bool{
+	"https": true,
+}
 
 // downloadRedirectHosts 是下载重定向的目标 host 白名单。
 // GitHub release 资产下载会从 github.com 302 到 objects/release-assets.githubusercontent.com；
@@ -74,6 +89,8 @@ func checkDownloadRedirect(req *http.Request, via []*http.Request) error {
 // githubAPIClient 用于 GitHub API 调用（获取 release 资产校验和），超时更短。
 // 复用下载的重定向策略（https + host 白名单），与 downloadClient 保持一致，
 // 防止 API 请求被重定向到任意主机。
+// 未设 Transport → 使用 http.DefaultTransport（Proxy: http.ProxyFromEnvironment），
+// 代理策略与 downloadClient 一致：读环境变量，未设置时直连。
 var githubAPIClient = &http.Client{
 	Timeout:       30 * time.Second,
 	CheckRedirect: checkDownloadRedirect,
@@ -115,6 +132,16 @@ func downloadToFile(ctx context.Context, downloadURL, filename, expectedSHA256 s
 	want, err := normalizeSHA256(expectedSHA256)
 	if err != nil {
 		return fmt.Errorf("期望的 SHA256 格式无效: %v", err)
+	}
+
+	// 初始 URL 协议校验：仅允许 https（见 downloadAllowedSchemes），
+	// 防止导出 API 调用方传入 http:// URL 导致明文下载被中间人篡改。
+	parsed, err := url.Parse(downloadURL)
+	if err != nil {
+		return fmt.Errorf("下载 URL 无效: %v", err)
+	}
+	if !downloadAllowedSchemes[strings.ToLower(parsed.Scheme)] {
+		return fmt.Errorf("下载 URL 必须使用 https（当前 %q），拒绝明文下载", parsed.Scheme)
 	}
 
 	// 1. 创建带有 Context 的请求
@@ -256,7 +283,18 @@ func DownloadVerifiedExecutable(ctx context.Context, downloadURL, filename, expe
 // SHA256 摘要（API 返回的 digest 字段由 GitHub 在资产上传时计算）。
 // repoSlug 形如 "owner/repo"，tag 为 release tag，assetName 为资产文件名。
 func FetchGitHubAssetDigest(ctx context.Context, repoSlug, tag, assetName string) (string, error) {
-	apiURL := fmt.Sprintf("https://api.github.com/repos/%s/releases/tags/%s", repoSlug, url.PathEscape(tag))
+	// repoSlug 按 / 分段逐段转义：作为导出 API，未来调用方可能传入用户输入，
+	// "../" 等成分若不转义会改变 URL 路径结构（tag 已转义，repoSlug 同样处理）。
+	// 注意 url.PathEscape 不转义 "." 与 ".."，含这些成分的段会改变 URL 路径
+	// 结构（路径注入），必须在入口显式拒绝。
+	slugSegments := strings.Split(repoSlug, "/")
+	for i, seg := range slugSegments {
+		if seg == "." || seg == ".." || strings.Contains(seg, "..") {
+			return "", fmt.Errorf("repoSlug 含非法路径成分 %q", seg)
+		}
+		slugSegments[i] = url.PathEscape(seg)
+	}
+	apiURL := fmt.Sprintf("https://api.github.com/repos/%s/releases/tags/%s", strings.Join(slugSegments, "/"), url.PathEscape(tag))
 	req, err := http.NewRequestWithContext(ctx, "GET", apiURL, nil)
 	if err != nil {
 		return "", err

@@ -26,7 +26,7 @@ func runWSCheck(ctx context.Context, cancel context.CancelFunc, conf scanner.Sca
 		<-keyDone // 再等待监听协程完全退出
 	}()
 
-	fmt.Printf("正在检测 WS 连接可用性...\n")
+	fmt.Println("正在检测 WS 连接可用性...")
 
 	// 文件路径从用户输出配置派生，避免 -o/-p 自定义后仍读取默认文件导致结果错位：
 	//   okPath   ← conf.JsonPath（okresult 类文件，默认 scanner.DefaultJsonPath）
@@ -41,6 +41,6 @@ func runWSCheck(ctx context.Context, cancel context.CancelFunc, conf scanner.Sca
 		// （不可用 → 黑名单，若启用），未检测的 IP 被忽略。
 		fmt.Println("WS 检测已中断，未检测的 IP 已忽略。")
 	default:
-		fmt.Printf("检测过程中发生错误: %v\n", err)
+		printErr("检测过程中发生错误: %v\n", err)
 	}
 }

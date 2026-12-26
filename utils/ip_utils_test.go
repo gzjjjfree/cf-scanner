@@ -1,11 +1,12 @@
 package utils
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"math"
+	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -17,18 +18,15 @@ import (
 
 	"github.com/gzjjjfree/cf-scanner/internal/notwork"
 	"github.com/gzjjjfree/cf-scanner/internal/types"
-	"github.com/schollz/progressbar/v3"
 )
 
+// testLogger 是 utils 各函数所需的 types.Logger 桩：utils 只依赖
+// WriteLog（进度条 UI 配置已拆到 scanner.ProgressUI，utils 不需要）。
 type testLogger struct {
 	msgs []string
 }
 
 func (l *testLogger) WriteLog(msg string) { l.msgs = append(l.msgs, msg) }
-
-func (l *testLogger) GetTheme() progressbar.Theme { return progressbar.Theme{} }
-
-func (l *testLogger) GetColorCodes() bool { return false }
 
 func (l *testLogger) contains(substr string) bool {
 	for _, msg := range l.msgs {
@@ -173,6 +171,38 @@ func TestParseIPDownloadsToCustomPath(t *testing.T) {
 	}
 }
 
+// F1 回归保护：自动下载且未固定摘要（fail-open 默认）时，必须输出
+// "未校验"醒目告警并指明对应的 CLI flag；提供摘要且校验通过时不得告警。
+func TestParseIPWarnsOnUnverifiedDownload(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	if err := os.WriteFile("notwork.json", []byte("[]"), 0o644); err != nil {
+		t.Fatalf("write notwork.json: %v", err)
+	}
+
+	original := downloadIPListFile
+	defer func() { downloadIPListFile = original }()
+	downloadIPListFile = func(ctx context.Context, url, filename, expectedSHA256 string, l types.Logger) error {
+		return os.WriteFile(filename, []byte("192.0.2.0/30\n"), 0o644)
+	}
+
+	logger := &testLogger{}
+	if _, _, perr := ParseIP(context.Background(), "ip.txt", 3, "", "notwork.json", logger); perr != nil {
+		t.Fatalf("ParseIP: %v", perr)
+	}
+	if !logger.contains("未进行 SHA256 完整性校验") || !logger.contains("--ip-list-sha256") {
+		t.Fatalf("unverified v4 download must warn prominently with the flag name, got: %v", logger.msgs)
+	}
+
+	logger6 := &testLogger{}
+	if _, _, perr := ParseIP6(context.Background(), "ipv6.txt", 3, "", "notwork.json", logger6); perr != nil {
+		t.Fatalf("ParseIP6: %v", perr)
+	}
+	if !logger6.contains("未进行 SHA256 完整性校验") || !logger6.contains("--ipv6-list-sha256") {
+		t.Fatalf("unverified v6 download must warn prominently with the flag name, got: %v", logger6.msgs)
+	}
+}
+
 // serveIPList 把 downloadIPListFile 指向本地测试服务器并返回内容的 SHA256。
 // original 须在替换前捕获（即默认实现），用真实 downloadToFile 校验路径。
 func serveIPList(t *testing.T, content string) string {
@@ -185,6 +215,7 @@ func serveIPList(t *testing.T, content string) string {
 		_, _ = w.Write([]byte(content))
 	}))
 	t.Cleanup(srv.Close)
+	allowTestHTTPScheme(t)
 	downloadIPListFile = func(ctx context.Context, url, filename, expectedSHA256 string, l types.Logger) error {
 		return original(ctx, srv.URL, filename, expectedSHA256, l)
 	}
@@ -235,6 +266,9 @@ func TestParseIPDownloadsWithMatchingDigest(t *testing.T) {
 	}
 	if !logger.contains("SHA256 校验通过") {
 		t.Fatalf("log should report successful verification, got: %v", logger.msgs)
+	}
+	if logger.contains("未进行 SHA256 完整性校验") {
+		t.Fatalf("verified download must not warn about missing checksum, got: %v", logger.msgs)
 	}
 	data, err := os.ReadFile("ip.txt")
 	if err != nil {
@@ -468,7 +502,7 @@ func TestParseIPSpanSmallBlocks(t *testing.T) {
 		if err != nil {
 			t.Fatalf("parseIPSpan(%q): %v", tc.cidr, err)
 		}
-		if span.count != tc.count || span.first.String() != tc.first || span.last.String() != tc.last {
+		if span.count.Cmp(new(big.Int).SetUint64(tc.count)) != 0 || span.first.String() != tc.first || span.last.String() != tc.last {
 			t.Errorf("parseIPSpan(%q) = count %d [%s..%s], want count %d [%s..%s]",
 				tc.cidr, span.count, span.first, span.last, tc.count, tc.first, tc.last)
 		}
@@ -485,7 +519,7 @@ func TestParseIPSpanLargeCIDR(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parseIPSpan: %v", err)
 	}
-	if want := uint64(1<<24 - 2); span.count != want {
+	if want := big.NewInt(int64(1<<24 - 2)); span.count.Cmp(want) != 0 {
 		t.Fatalf("count = %d, want %d", span.count, want)
 	}
 	if span.first.String() != "10.0.0.1" || span.last.String() != "10.255.255.254" {
@@ -493,36 +527,80 @@ func TestParseIPSpanLargeCIDR(t *testing.T) {
 	}
 }
 
-// IPv6 小区间与超大段（计数封顶 MaxUint64）都必须正确处理，抽样不得溢出或死循环。
+// IPv6 小区间与超大段（/32，地址数 2^96 远超 uint64）都必须正确处理：
+// 计数精确不封顶、区间端点正确、抽样覆盖整个网段而非开头一小段。
 func TestParseIPSpanIPv6(t *testing.T) {
 	span, err := parseIPSpan("2001:db8::/126")
 	if err != nil {
 		t.Fatalf("parseIPSpan: %v", err)
 	}
-	if span.count != 2 || span.first.String() != "2001:db8::1" || span.last.String() != "2001:db8::2" {
+	if span.count.Cmp(big.NewInt(2)) != 0 || span.first.String() != "2001:db8::1" || span.last.String() != "2001:db8::2" {
 		t.Fatalf("span = count %d [%s..%s], want count 2 [2001:db8::1..2001:db8::2]",
 			span.count, span.first, span.last)
 	}
 
-	// 2001:db8::/32 有 2^96 个地址，计数封顶为 MaxUint64（可用区间 = 封顶值 - 2）
+	// 2001:db8::/32 有 2^96 个地址，剔除网络/广播后可用区间 = 2^96 - 2。
+	// 计数必须精确（不得封顶为 MaxUint64），last 必须是网段末尾地址。
 	span, err = parseIPSpan("2001:db8::/32")
 	if err != nil {
 		t.Fatalf("parseIPSpan: %v", err)
 	}
-	if span.count != math.MaxUint64-2 {
-		t.Fatalf("count = %d, want capped %d", span.count, uint64(math.MaxUint64)-2)
+	wantCount := new(big.Int).Sub(new(big.Int).Lsh(big.NewInt(1), 96), big.NewInt(2))
+	if span.count.Cmp(wantCount) != 0 {
+		t.Fatalf("count = %s, want exact %s (must not be capped)", span.count, wantCount)
 	}
 	if span.first.String() != "2001:db8::1" {
 		t.Fatalf("first = %s, want 2001:db8::1", span.first)
 	}
-	got := sampleRange(span, 10, map[string]struct{}{})
-	if len(got) < 10 || len(got) > 11 {
-		t.Fatalf("sampleRange len = %d, want 10..11", len(got))
+	// /32 剩 96 位主机位：广播地址 = 2001:db8:ffff:ffff:ffff:ffff:ffff:ffff，
+	// 剔除后可用 last = ...fffe
+	if span.last.String() != "2001:db8:ffff:ffff:ffff:ffff:ffff:fffe" {
+		t.Fatalf("last = %s, want 2001:db8:ffff:ffff:ffff:ffff:ffff:fffe", span.last)
 	}
+}
+
+// 回归保护：/32 超大 IPv6 网段（地址数 2^96 >> uint64）的抽样必须覆盖
+// 整个网段，而不是集中在开头约一个 /64（uint64 偏移封顶的历史 bug）。
+// 抽样按步长桶顺序推进，最后一个桶的偏移必然落在网段后段——
+// 若实现退回 uint64 偏移，所有样本都会挤在开头 2^64 范围内。
+func TestSampleRangeHugeIPv6CoversWholeBlock(t *testing.T) {
+	span, err := parseIPSpan("2001:db8::/32")
+	if err != nil {
+		t.Fatalf("parseIPSpan: %v", err)
+	}
+	const target = 500
+	got := sampleRange(span, target, map[string]struct{}{})
+	if len(got) < target || len(got) > target+1 {
+		t.Fatalf("sampleRange len = %d, want %d..%d", len(got), target, target+1)
+	}
+
+	first := new(big.Int).SetBytes(span.first.To16())
+	// 步长桶顺序推进：第 i 个样本的偏移 ∈ [i*step, (i+1)*step)，
+	// 因此最后一个样本的偏移必然 ≥ (target-1)*step ≈ count*(target-1)/target，
+	// 远超一个 /64（2^64）——样本不可能全部集中在开头一个 /64 内。
+	maxOffset := new(big.Int)
 	for _, ip := range got {
+		parsed := net.ParseIP(ip)
+		if parsed == nil || parsed.To4() != nil {
+			t.Fatalf("sampled %q is not a valid IPv6 address", ip)
+		}
 		if !strings.HasPrefix(ip, "2001:db8:") {
 			t.Fatalf("sampled %q outside 2001:db8::/32", ip)
 		}
+		v := new(big.Int).SetBytes(parsed.To16())
+		off := new(big.Int).Sub(v, first)
+		if off.Sign() < 0 || off.Cmp(span.count) >= 0 {
+			t.Fatalf("sampled %q offset %s outside span [0, %s)", ip, off, span.count)
+		}
+		if off.Cmp(maxOffset) > 0 {
+			maxOffset.Set(off)
+		}
+	}
+	// 最后一个样本的偏移必须深入网段后段（至少超过网段一半），
+	// 证明抽样覆盖整个 /32 而非开头一个 /64。
+	half := new(big.Int).Rsh(span.count, 1)
+	if maxOffset.Cmp(half) <= 0 {
+		t.Fatalf("max sampled offset %s <= half of span %s: sampling concentrated at block start", maxOffset, half)
 	}
 }
 
@@ -683,6 +761,45 @@ func TestParseCIDRWrapper(t *testing.T) {
 	}
 }
 
+// L1 回归保护：ParseCIDR 对超过物化上限的大段必须报错而非全量展开
+// （/8 会物化 1600 万个 IP 字符串，OOM 陷阱）；上限内的小段照常展开。
+func TestParseCIDRRejectsLargeBlock(t *testing.T) {
+	if _, err := ParseCIDR("10.0.0.0/8"); err == nil {
+		t.Fatal("ParseCIDR(/8) should return an error (exceeds expansion cap)")
+	}
+	// /16 可用地址 65534 ≤ 上限 65536：仍允许展开
+	if _, err := ParseCIDR("10.0.0.0/16"); err != nil {
+		t.Fatalf("ParseCIDR(/16) should succeed within cap: %v", err)
+	}
+}
+
+// L2 回归保护：buildIPGroups 对超大 testCount（直接调用方绕过 Check() 传入）
+// 必须钳制到上限抽样而非以过大 target 物化大段，并记录告警。
+func TestBuildIPGroupsClampsExcessiveTestCount(t *testing.T) {
+	logger := &testLogger{}
+	groups, count, invalid := buildIPGroups(
+		[]string{"10.0.0.0/8"},
+		false,
+		100000, // 远超 Check() 上限 5000 的直接调用方输入
+		map[string]struct{}{},
+		true,
+		logger,
+	)
+	if len(invalid) != 0 {
+		t.Fatalf("invalid = %v, want none", invalid)
+	}
+	if len(groups) != 1 {
+		t.Fatalf("groups = %d, want 1", len(groups))
+	}
+	// 钳制到 5000 后按步长桶抽样：5000..5001 个
+	if count < 5000 || count > 5001 {
+		t.Fatalf("count = %d, want 5000..5001 (clamped to maxSampleTarget)", count)
+	}
+	if !logger.contains("钳制") {
+		t.Fatalf("log should report the clamp, got: %v", logger.msgs)
+	}
+}
+
 // 端到端回归：ip.txt 含 /8 大段时不得全量展开，抽样结果必须正确。
 func TestParseIPLargeCIDREndToEnd(t *testing.T) {
 	dir := t.TempDir()
@@ -751,6 +868,42 @@ func TestReadLinesPlainText(t *testing.T) {
 	}
 	if len(ips) != 2 || ips[0] != "192.0.2.0/30" || ips[1] != "198.51.100.0/30" {
 		t.Fatalf("ips = %v, want [192.0.2.0/30 198.51.100.0/30]", ips)
+	}
+}
+
+// 回归保护：IP 输入文件没有大小边界时，极大的输入文件会带来多份全量内存
+// 占用（原始字节 + 字符串转换 + 行切片）。ReadLines 必须拒绝超过 1 MB 的
+// 文件并给出明确提示；恰好 1 MB 的文件仍应正常读取。
+func TestReadLinesRejectsOversizedFile(t *testing.T) {
+	dir := t.TempDir()
+
+	// 超限文件（1 MB + 1 字节）：必须拒绝
+	bigPath := filepath.Join(dir, "big.txt")
+	if err := os.WriteFile(bigPath, append(bytes.Repeat([]byte("1.2.3.4\n"), 131072), 'x'), 0o644); err != nil {
+		t.Fatalf("写入超限文件失败: %v", err)
+	}
+	ips, isJSON, err := ReadLines(bigPath)
+	if err == nil {
+		t.Fatal("ReadLines 应拒绝超过 1 MB 的文件")
+	}
+	if ips != nil || isJSON {
+		t.Fatalf("ReadLines = %v/%v, want nil/false on size error", ips, isJSON)
+	}
+	if !strings.Contains(err.Error(), "1 MB") {
+		t.Fatalf("错误应提示大小上限，got: %v", err)
+	}
+
+	// 恰好 1 MB 的文件（131072 行 × 8 字节）：不得误伤
+	exactPath := filepath.Join(dir, "exact.txt")
+	if err := os.WriteFile(exactPath, bytes.Repeat([]byte("1.2.3.4\n"), 131072), 0o644); err != nil {
+		t.Fatalf("写入恰好 1 MB 的文件失败: %v", err)
+	}
+	ips, _, err = ReadLines(exactPath)
+	if err != nil {
+		t.Fatalf("恰好 1 MB 的文件不应被拒绝: %v", err)
+	}
+	if len(ips) != 131072 {
+		t.Fatalf("恰好 1 MB 的文件应解析出 131072 个条目, got %d", len(ips))
 	}
 }
 
@@ -845,7 +998,7 @@ func TestParseIPSpanIPv6SingleAddress(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parseIPSpan: %v", err)
 	}
-	if span.count != 1 || span.first.String() != "2001:db8::1" || span.last.String() != "2001:db8::1" {
+	if span.count.Cmp(big.NewInt(1)) != 0 || span.first.String() != "2001:db8::1" || span.last.String() != "2001:db8::1" {
 		t.Fatalf("span = count %d [%s..%s], want count 1 [2001:db8::1..2001:db8::1]",
 			span.count, span.first, span.last)
 	}

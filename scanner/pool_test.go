@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
@@ -24,7 +26,8 @@ import (
 
 // TestCheckWSAvailability_RejectsInvalidWSPath 表驱动验证 WsConnect 注入防线：
 // WsConnect 会被直接拼接进 "wss://"+host+path 的 URL，以下注入变形都必须在
-// 拨号之前被拒绝（纯校验路径，不触网）。
+// 拨号之前被拒绝（纯校验路径，不触网）。配置错误必须返回 error（而非映射为
+// "节点不可用"），否则批量检测会把全部地址写入黑名单。
 func TestCheckWSAvailability_RejectsInvalidWSPath(t *testing.T) {
 	tests := []struct {
 		name      string
@@ -40,19 +43,23 @@ func TestCheckWSAvailability_RejectsInvalidWSPath(t *testing.T) {
 		{"含空格", "/ws path"},
 		{"含控制字符", "/ws\x01"},
 		{"含 DEL 字符", "/ws\x7f"},
+		{"非法百分号转义", "/%zz"},
+		{"尾部孤立百分号", "/ws%"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			c := ScanConfig{WsConnect: tt.wsConnect}
-			if c.checkWSAvailability(context.Background(), "127.0.0.1", "example.com", &testLogger{}) {
-				t.Errorf("非法 WS 路径 %q 应被拒绝", tt.wsConnect)
+			ok, err := c.checkWSAvailability(context.Background(), "127.0.0.1", "example.com")
+			if ok || err == nil {
+				t.Errorf("非法 WS 路径 %q 应被拒绝（返回配置错误），got (%v, %v)", tt.wsConnect, ok, err)
 			}
 		})
 	}
 }
 
 // TestCheckWSAvailability_InvalidHost 表驱动验证非法域名在提取 SNI 主机名
-// 失败时直接返回 false（纯校验路径，不触网）。
+// 失败时返回配置错误（纯校验路径，不触网）——配置错误不得映射为
+// "节点不可用"，否则批量检测会把全部地址写入黑名单。
 func TestCheckWSAvailability_InvalidHost(t *testing.T) {
 	tests := []struct {
 		name string
@@ -65,20 +72,23 @@ func TestCheckWSAvailability_InvalidHost(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			c := ScanConfig{WsConnect: "/ws"}
-			if c.checkWSAvailability(context.Background(), "127.0.0.1", tt.host, &testLogger{}) {
-				t.Errorf("非法域名 %q 应被拒绝", tt.host)
+			ok, err := c.checkWSAvailability(context.Background(), "127.0.0.1", tt.host)
+			if ok || err == nil {
+				t.Errorf("非法域名 %q 应被拒绝（返回配置错误），got (%v, %v)", tt.host, ok, err)
 			}
 		})
 	}
 }
 
-// TestCheckWSAvailability_UnreachableIP 验证不可达 IP 的 WS 检测返回 false。
+// TestCheckWSAvailability_UnreachableIP 验证不可达 IP 的 WS 检测返回
+// (false, nil)：网络失败是黑名单候选，但不是配置错误（err 必须为 nil）。
 // 127.0.0.1:443 无监听时拨号立即被拒绝；即便本机恰好有服务监听 443，
 // 非 WS 服务或证书不匹配也会使握手/升级失败，两种情况都应返回 false。
 func TestCheckWSAvailability_UnreachableIP(t *testing.T) {
 	c := ScanConfig{WsConnect: "/ws"}
-	if c.checkWSAvailability(context.Background(), "127.0.0.1", "example.com", &testLogger{}) {
-		t.Fatal("不可达 IP 的 WS 检测应返回 false")
+	ok, err := c.checkWSAvailability(context.Background(), "127.0.0.1", "example.com")
+	if ok || err != nil {
+		t.Fatalf("不可达 IP 的 WS 检测应返回 (false, nil)，got (%v, %v)", ok, err)
 	}
 }
 
@@ -95,8 +105,9 @@ func TestCheckWSAvailability_WSUpgradeSuccess(t *testing.T) {
 	}))
 
 	c := ScanConfig{WsConnect: "/ws"}
-	if !c.checkWSAvailability(context.Background(), "127.0.0.1", "example.com", &testLogger{}) {
-		t.Fatal("WS 升级成功应返回 true")
+	ok, err := c.checkWSAvailability(context.Background(), "127.0.0.1", "example.com")
+	if !ok || err != nil {
+		t.Fatalf("WS 升级成功应返回 (true, nil)，got (%v, %v)", ok, err)
 	}
 }
 
@@ -108,8 +119,9 @@ func TestCheckWSAvailability_ServerRejects(t *testing.T) {
 	}))
 
 	c := ScanConfig{WsConnect: "/ws"}
-	if c.checkWSAvailability(context.Background(), "127.0.0.1", "example.com", &testLogger{}) {
-		t.Fatal("服务端拒绝（403）时 WS 检测应返回 false")
+	ok, err := c.checkWSAvailability(context.Background(), "127.0.0.1", "example.com")
+	if ok || err != nil {
+		t.Fatalf("服务端拒绝（403）时 WS 检测应返回 (false, nil)，got (%v, %v)", ok, err)
 	}
 }
 
@@ -127,12 +139,135 @@ func TestRunScanPool_FiltersUnreachableIPs(t *testing.T) {
 
 	l := &testLogger{}
 	// worker 数/域名/延迟阈值均取自 conf（单一来源，不重复传参）
-	results := RunScanPool(context.Background(), ScanConfig{NThreads: 2, SniDomain: "example.com", MaxLatency: 10000}, [][]string{{"127.0.0.1", "127.0.0.2"}}, 2, l)
+	results, err := RunScanPool(context.Background(), ScanConfig{NThreads: 2, SniDomain: "example.com", MaxLatency: 10000}, [][]string{{"127.0.0.1", "127.0.0.2"}}, 2, l)
+	if err != nil {
+		t.Fatalf("合法域名不应返回错误: %v", err)
+	}
 	if len(results) != 1 || results[0].IP != "127.0.0.1" {
 		t.Fatalf("应只保留可达的 127.0.0.1, got %+v", results)
 	}
 	if !results[0].IsSuccess {
 		t.Fatal("保留的结果应为成功项")
+	}
+}
+
+// L4 回归保护：测试地址非法时 RunScanPool 必须返回错误（而非静默 nil），
+// 调用方据此区分"无效域名终止"与"无 IP 通过测试"，避免误报网络诊断结论。
+func TestRunScanPool_InvalidDomainReturnsError(t *testing.T) {
+	l := &testLogger{}
+	results, err := RunScanPool(context.Background(), ScanConfig{NThreads: 2, SniDomain: ""}, [][]string{{"127.0.0.1"}}, 1, l)
+	if err == nil {
+		t.Fatal("非法域名应返回错误")
+	}
+	if results != nil {
+		t.Fatalf("错误路径应返回 nil 结果, got %+v", results)
+	}
+	if !l.contains("扫描终止") {
+		t.Fatalf("应通过 logger 输出终止原因, got: %v", l.msgs)
+	}
+}
+
+// L2 回归保护：RunScanPool 是导出 API，直接调用方传 NThreads=0（未经
+// Check() 钳制）时不得泄漏投放协程——旧实现无 worker 启动，投放协程填满
+// 200 缓冲后永久阻塞在 jobs <- ip，函数永不返回。兜底为默认 100 并告警。
+// 任务数超过缓冲（250 > 200）才能复现旧实现的死锁路径。
+func TestRunScanPool_ZeroThreadsFallsBackToDefault(t *testing.T) {
+	l := &testLogger{}
+
+	// 250 个不可达 IP（TEST-NET-3，拨号超时），ScanTimeout=1s：
+	// 兜底后 100 worker 约 3 批完成；无兜底则投放协程阻塞、永不返回。
+	var ips []string
+	for i := range 250 {
+		ips = append(ips, fmt.Sprintf("203.0.113.%d", i%254+1))
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := RunScanPool(context.Background(),
+			ScanConfig{NThreads: 0, SniDomain: "example.com", MaxLatency: 100, ScanTimeout: 1},
+			[][]string{ips}, 250, l)
+		done <- err
+	}()
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("合法域名不应返回错误: %v", err)
+		}
+	case <-time.After(20 * time.Second):
+		t.Fatal("NThreads=0 应兜底为默认值并正常完成，实际阻塞（投放协程泄漏）")
+	}
+
+	if !l.contains("已使用默认值 100") {
+		t.Fatalf("应通过 logger 输出兜底告警, got: %v", l.msgs)
+	}
+}
+
+// L2 回归保护：RunScanPool 是导出 API，直接调用方传极大 MaxLatency（未经
+// Check() 钳制 ≤2000）时，scanIPWithSNI 的 latency*1000 溢出为负数，所有
+// IP 都被判为"延迟超标"（静默空结果）。兜底钳制到最大不溢出值。
+// 告警断言不依赖服务器（不可达 IP 也会触发钳制告警）；过滤行为断言需要
+// 绑定 127.0.0.1:443，非特权环境自动跳过。
+func TestRunScanPool_MaxLatencyOverflowClamped(t *testing.T) {
+	// 无条件部分：钳制告警与 IP 是否可达无关
+	l := &testLogger{}
+	if _, err := RunScanPool(context.Background(),
+		ScanConfig{NThreads: 2, SniDomain: "example.com", MaxLatency: math.MaxInt64, ScanTimeout: 1},
+		[][]string{{"192.0.2.1"}}, 1, l); err != nil {
+		t.Fatalf("合法域名不应返回错误: %v", err)
+	}
+	if !l.contains("已钳制") {
+		t.Fatalf("应通过 logger 输出钳制告警, got: %v", l.msgs)
+	}
+
+	// 特权部分：钳制后可达 IP 应通过延迟过滤
+	//（旧实现 latency*1000 溢出为负，所有 IP 被判超标）
+	startTLSOn443(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	l2 := &testLogger{}
+	results, err := RunScanPool(context.Background(),
+		ScanConfig{NThreads: 2, SniDomain: "example.com", MaxLatency: math.MaxInt64, ScanTimeout: 1},
+		[][]string{{"127.0.0.1"}}, 1, l2)
+	if err != nil {
+		t.Fatalf("合法域名不应返回错误: %v", err)
+	}
+	if len(results) != 1 || results[0].IP != "127.0.0.1" {
+		t.Fatalf("钳制后可达 IP 应通过延迟过滤, got %+v", results)
+	}
+}
+
+// L2 回归保护：直接调用方传 MaxLatency <= 0（未经 Check() 钳制）时，
+// latencyUs > latency*1000 恒真，所有 IP 都被判为"延迟超标"。兜底为
+// Check() 的默认值 200 并告警。告警断言不依赖服务器；过滤行为断言需要
+// 绑定 127.0.0.1:443，非特权环境自动跳过。
+func TestRunScanPool_NonPositiveMaxLatencyFallsBackToDefault(t *testing.T) {
+	// 无条件部分：兜底告警与 IP 是否可达无关
+	l := &testLogger{}
+	if _, err := RunScanPool(context.Background(),
+		ScanConfig{NThreads: 2, SniDomain: "example.com", MaxLatency: 0, ScanTimeout: 1},
+		[][]string{{"192.0.2.1"}}, 1, l); err != nil {
+		t.Fatalf("合法域名不应返回错误: %v", err)
+	}
+	if !l.contains("已使用默认值 200ms") {
+		t.Fatalf("应通过 logger 输出兜底告警, got: %v", l.msgs)
+	}
+
+	// 特权部分：兜底后可达 IP 应通过延迟过滤
+	startTLSOn443(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	l2 := &testLogger{}
+	results, err := RunScanPool(context.Background(),
+		ScanConfig{NThreads: 2, SniDomain: "example.com", MaxLatency: 0, ScanTimeout: 1},
+		[][]string{{"127.0.0.1"}}, 1, l2)
+	if err != nil {
+		t.Fatalf("合法域名不应返回错误: %v", err)
+	}
+	if len(results) != 1 || results[0].IP != "127.0.0.1" {
+		t.Fatalf("兜底后可达 IP 应通过延迟过滤, got %+v", results)
 	}
 }
 
@@ -146,7 +281,9 @@ func TestRunScanPool_FillsProgressBarOnCancel(t *testing.T) {
 	cancel() // 已取消：投放与 worker 立即退出
 
 	ips := [][]string{{"192.0.2.1", "192.0.2.2", "192.0.2.3"}}
-	RunScanPool(ctx, ScanConfig{NThreads: 2, SniDomain: "example.com", MaxLatency: 100, ScanTimeout: 1}, ips, 3, l)
+	if _, err := RunScanPool(ctx, ScanConfig{NThreads: 2, SniDomain: "example.com", MaxLatency: 100, ScanTimeout: 1}, ips, 3, l); err != nil {
+		t.Fatalf("合法域名不应返回错误: %v", err)
+	}
 
 	// 未补齐时 worker 立即退出、进度停留在 0%；补齐后最终渲染为 100%
 	if !l.contains("100%") {
@@ -176,6 +313,64 @@ func TestRunDeepTest_FillsProgressBarOnCancel(t *testing.T) {
 	}
 	if !l.contains("深度测速已手动停止") {
 		t.Fatalf("应输出手动停止提示，实际日志: %v", l.msgs)
+	}
+}
+
+// TestFinalizeDeepTest_SavesBlacklistOnCancel 验证中断路径（ctx 取消，
+// Ctrl+C/Esc）下已确认失效的 IP 照常写入黑名单，并输出手动停止提示。
+// invalidIPs 只含已确认 WS 被封锁的 IP（未测速项不在其中），中断时保存
+// 是安全的——与 CheckWSConnections 的中断汇总语义一致，避免本轮已确认
+// 的失效 IP 丢失、下次扫描重复探测。
+func TestFinalizeDeepTest_SavesBlacklistOnCancel(t *testing.T) {
+	notworkPath := filepath.Join(t.TempDir(), "notwork.json")
+
+	l := &testLogger{}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel() // 模拟 Ctrl+C/Esc 中断
+
+	invalidIPs := []types.IPAddr{{Address: "127.0.0.2"}}
+	finalizeDeepTest(ctx, ScanConfig{BlacklistPath: notworkPath}, invalidIPs, l)
+
+	if !l.contains("深度测速已手动停止") {
+		t.Fatalf("应输出手动停止提示，实际日志: %v", l.msgs)
+	}
+
+	// 核心断言：中断路径下已确认失效的 IP 仍被写入黑名单
+	data, err := os.ReadFile(notworkPath)
+	if err != nil {
+		t.Fatalf("中断路径应保存黑名单，读取失败: %v（日志: %v）", err, l.msgs)
+	}
+	if !strings.Contains(string(data), "127.0.0.2") {
+		t.Errorf("黑名单应包含已确认失效的 IP 127.0.0.2: %s", data)
+	}
+}
+
+// TestFinalizeDeepTest_BlacklistDisabledOnCancel 验证黑名单关闭（默认语义）
+// 且中断路径时：不创建任何黑名单文件，日志提示未启用及未写入数量。
+func TestFinalizeDeepTest_BlacklistDisabledOnCancel(t *testing.T) {
+	// 回归保护：关闭时不得创建 cwd 下 notwork.json（连同锁文件）
+	const notworkPath = "notwork.json"
+	_, preErr := os.Stat(notworkPath)
+	preExists := preErr == nil
+	defer func() {
+		if !preExists {
+			_ = os.Remove(notworkPath)
+			_ = os.Remove(notworkPath + ".lock")
+		}
+	}()
+
+	l := &testLogger{}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	invalidIPs := []types.IPAddr{{Address: "203.0.113.5"}}
+	finalizeDeepTest(ctx, ScanConfig{BlacklistPath: ""}, invalidIPs, l)
+
+	if _, err := os.Stat(notworkPath); !os.IsNotExist(err) {
+		t.Fatalf("黑名单关闭时不应创建 %s（stat err = %v）", notworkPath, err)
+	}
+	if !l.contains("黑名单未启用") || !l.contains("深度测速已手动停止") {
+		t.Errorf("日志应提示黑名单未启用与手动停止, got: %v", l.msgs)
 	}
 }
 
@@ -211,13 +406,13 @@ func TestRunSpeedWithWS_CancelsSpeedWhenWSBlocked(t *testing.T) {
 	start := time.Now()
 	speedStarted := make(chan struct{})
 
-	speed, err, blocked := runSpeedWithWS(
+	speed, _, err, blocked := runSpeedWithWS(
 		context.Background(),
-		func() bool { return false },
-		func(ctx context.Context) (float64, error) {
+		func() (bool, error) { return false, nil },
+		func(ctx context.Context) (float64, time.Duration, error) {
 			close(speedStarted)
 			<-ctx.Done()
-			return 0, ctx.Err()
+			return 0, 0, ctx.Err()
 		},
 	)
 
@@ -247,18 +442,18 @@ func TestRunSpeedWithWS_RunsConcurrently(t *testing.T) {
 	var wsDoneAt time.Time
 	var speedDoneAt time.Time
 
-	speed, err, blocked := runSpeedWithWS(
+	speed, elapsed, err, blocked := runSpeedWithWS(
 		context.Background(),
-		func() bool {
+		func() (bool, error) {
 			time.Sleep(300 * time.Millisecond)
 			wsDoneAt = time.Now()
 			close(wsDone)
-			return true
+			return true, nil
 		},
-		func(ctx context.Context) (float64, error) {
+		func(ctx context.Context) (float64, time.Duration, error) {
 			time.Sleep(100 * time.Millisecond)
 			speedDoneAt = time.Now()
-			return 12.5, nil
+			return 12.5, 100 * time.Millisecond, nil
 		},
 	)
 
@@ -270,6 +465,9 @@ func TestRunSpeedWithWS_RunsConcurrently(t *testing.T) {
 	}
 	if speed != 12.5 {
 		t.Fatalf("speed = %v, want 12.5", speed)
+	}
+	if elapsed != 100*time.Millisecond {
+		t.Fatalf("elapsed = %v, want 100ms", elapsed)
 	}
 	select {
 	case <-wsDone:
@@ -283,10 +481,10 @@ func TestRunSpeedWithWS_RunsConcurrently(t *testing.T) {
 
 // TestRunSpeedWithWS_NoSWSCheck 验证不启用 WS 时直接返回测速结果。
 func TestRunSpeedWithWS_NoSWSCheck(t *testing.T) {
-	speed, err, blocked := runSpeedWithWS(
+	speed, _, err, blocked := runSpeedWithWS(
 		context.Background(),
 		nil,
-		func(context.Context) (float64, error) { return 8.5, nil },
+		func(context.Context) (float64, time.Duration, error) { return 8.5, 0, nil },
 	)
 	if blocked {
 		t.Fatal("无 WS 检查不应返回 wsBlocked=true")
@@ -368,20 +566,172 @@ func TestCheckWSAvailability_IPv6Loopback(t *testing.T) {
 	}))
 
 	c := ScanConfig{WsConnect: "/ws"}
-	if !c.checkWSAvailability(context.Background(), "::1", "example.com", &testLogger{}) {
-		t.Fatal("IPv6 回环地址 WS 升级成功应返回 true（旧实现 ip+\":443\" 会因冒号过多拨号失败）")
+	ok, err := c.checkWSAvailability(context.Background(), "::1", "example.com")
+	if !ok || err != nil {
+		t.Fatalf("IPv6 回环地址 WS 升级成功应返回 (true, nil)，got (%v, %v)（旧实现 ip+\":443\" 会因冒号过多拨号失败）", ok, err)
 	}
 }
 
 // TestCheckWSAvailability_CanceledContext 验证已取消的 ctx 下 WS 检测立即
-// 返回 false：拨号 ctx 派生自调用方 ctx，取消后不会等满 wsCheckTimeout。
+// 返回 (false, nil)：拨号 ctx 派生自调用方 ctx，取消后不会等满 wsCheckTimeout；
+// 取消导致的失败是网络侧结果，不是配置错误。
 func TestCheckWSAvailability_CanceledContext(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
 	c := ScanConfig{WsConnect: "/ws"}
-	if c.checkWSAvailability(ctx, "127.0.0.1", "example.com", &testLogger{}) {
-		t.Fatal("已取消的 ctx 下 WS 检测应返回 false")
+	ok, err := c.checkWSAvailability(ctx, "127.0.0.1", "example.com")
+	if ok || err != nil {
+		t.Fatalf("已取消的 ctx 下 WS 检测应返回 (false, nil)，got (%v, %v)", ok, err)
+	}
+}
+
+// TestRunSpeedWithWS_ConfigErrorNotBlocked 验证 WS 检查返回配置错误时：
+// 错误原样返回、wsBlocked=false（不得当作"WS 被封锁"写入黑名单），
+// 且并发启动的测速被取消。
+func TestRunSpeedWithWS_ConfigErrorNotBlocked(t *testing.T) {
+	speedStarted := make(chan struct{})
+	cfgErr := errors.New("WS 路径非法，拒绝发起连接")
+
+	speed, _, err, blocked := runSpeedWithWS(
+		context.Background(),
+		func() (bool, error) { return false, cfgErr },
+		func(ctx context.Context) (float64, time.Duration, error) {
+			close(speedStarted)
+			<-ctx.Done()
+			return 0, 0, ctx.Err()
+		},
+	)
+
+	if !errors.Is(err, cfgErr) {
+		t.Fatalf("配置错误应原样返回，got %v", err)
+	}
+	if blocked {
+		t.Fatal("配置错误不得返回 wsBlocked=true（否则会被误写入黑名单）")
+	}
+	if speed != 0 {
+		t.Fatalf("配置错误不应返回测速结果: %v", speed)
+	}
+	select {
+	case <-speedStarted:
+	default:
+		t.Fatal("测速应与 WS 检查并发启动")
+	}
+}
+
+// TestCheckWSConnections_InvalidDomainReturnsError 验证非法测试地址（domain）
+// 在启动 worker 前即作为函数错误返回：不得逐 IP 静默失败后把全部地址写入
+// 黑名单（全量误拉黑）。
+func TestCheckWSConnections_InvalidDomainReturnsError(t *testing.T) {
+	dir := t.TempDir()
+	okPath := filepath.Join(dir, "ok.json")
+	resultPath := filepath.Join(dir, "result.json")
+
+	entries := []types.IPAddr{{Address: "127.0.0.1"}, {Address: "127.0.0.2"}}
+	data, err := json.Marshal(entries)
+	if err != nil {
+		t.Fatalf("序列化测试条目失败: %v", err)
+	}
+	if err := os.WriteFile(okPath, data, 0644); err != nil {
+		t.Fatalf("写入测试文件失败: %v", err)
+	}
+
+	// 回归保护：配置错误路径不得触发 SaveNotWork（写 cwd 下 notwork.json）
+	const notworkPath = "notwork.json"
+	_, preErr := os.Stat(notworkPath)
+	preExists := preErr == nil
+	defer func() {
+		if !preExists {
+			_ = os.Remove(notworkPath)
+			_ = os.Remove(notworkPath + ".lock")
+		}
+	}()
+
+	c := ScanConfig{WsConnect: "/ws", BlacklistPath: notworkPath}
+	err = c.CheckWSConnections(context.Background(), "", okPath, resultPath, &testLogger{})
+	if err == nil {
+		t.Fatal("非法测试地址应返回错误")
+	}
+	if !strings.Contains(err.Error(), "无效") {
+		t.Errorf("错误应指明测试地址无效: %v", err)
+	}
+	// 黑名单文件不得被创建：配置错误不是"节点不可用"
+	if _, statErr := os.Stat(notworkPath); !os.IsNotExist(statErr) {
+		t.Fatalf("配置错误路径不应写黑名单 %s（stat err = %v）", notworkPath, statErr)
+	}
+}
+
+// TestCheckWSConnections_InvalidWSPathRejectsPercentEscape 回归保护：
+// 非法百分号转义的 WS 路径（如 "/%zz"）必须在入口被拒绝——旧实现下它通过
+// 字符校验，但每个 IP 的 URL 解析都失败，批量检测后全部地址被写入黑名单。
+func TestCheckWSConnections_InvalidWSPathRejectsPercentEscape(t *testing.T) {
+	dir := t.TempDir()
+	okPath := filepath.Join(dir, "ok.json")
+	resultPath := filepath.Join(dir, "result.json")
+
+	data, err := json.Marshal([]types.IPAddr{{Address: "127.0.0.1"}})
+	if err != nil {
+		t.Fatalf("序列化测试条目失败: %v", err)
+	}
+	if err := os.WriteFile(okPath, data, 0644); err != nil {
+		t.Fatalf("写入测试文件失败: %v", err)
+	}
+
+	const notworkPath = "notwork.json"
+	_, preErr := os.Stat(notworkPath)
+	preExists := preErr == nil
+	defer func() {
+		if !preExists {
+			_ = os.Remove(notworkPath)
+			_ = os.Remove(notworkPath + ".lock")
+		}
+	}()
+
+	c := ScanConfig{WsConnect: "/%zz", BlacklistPath: notworkPath}
+	err = c.CheckWSConnections(context.Background(), "example.com", okPath, resultPath, &testLogger{})
+	if err == nil {
+		t.Fatal("非法百分号转义的 WS 路径应被入口拒绝")
+	}
+	if _, statErr := os.Stat(notworkPath); !os.IsNotExist(statErr) {
+		t.Fatalf("配置错误路径不应写黑名单 %s（stat err = %v）", notworkPath, statErr)
+	}
+}
+
+// TestRunDeepTest_InvalidWsConnectDisablesCheck 验证 RunDeepTest 对非法
+// WsConnect 的兜底：直接调用方未经 Check() 清洗时，本次运行禁用 WS 检测
+// 并告警，不得把候选 IP 当作"WS 被封锁"写入黑名单。
+func TestRunDeepTest_InvalidWsConnectDisablesCheck(t *testing.T) {
+	dir := t.TempDir()
+	notworkPath := filepath.Join(dir, "notwork.json")
+
+	l := &testLogger{}
+	candidates := []types.FinalResult{{IP: "192.0.2.1", Latency: "1ms", RawLatency: 1}}
+	// 不可达 IP：测速失败走普通错误分支；WS 检测已被禁用，不会触发黑名单写入
+	out := RunDeepTest(context.Background(),
+		ScanConfig{SniDomain: "example.com", MinSpeed: 5, WsConnect: "/%zz", BlacklistPath: notworkPath, ScanTimeout: 1, SpeedTimeout: 1},
+		1, candidates, l)
+	if len(out) != 0 {
+		t.Fatalf("不可达 IP 不应产生结果，got %+v", out)
+	}
+	if !l.contains("已禁用 WS 检测") {
+		t.Fatalf("应告警并禁用 WS 检测, got: %v", l.msgs)
+	}
+	if _, err := os.Stat(notworkPath); !os.IsNotExist(err) {
+		t.Fatalf("非法 WS 路径不得写黑名单 %s（stat err = %v）", notworkPath, err)
+	}
+}
+
+// TestRunDeepTest_NanMinSpeedFallsBackToDefault 验证 RunDeepTest 对 NaN
+// MinSpeed 的兜底：NaN 对任何比较均为 false，speed < NaN 恒假，任何测速成功
+// 的 IP 都会通过阈值。兜底为默认值 5 并告警。
+func TestRunDeepTest_NanMinSpeedFallsBackToDefault(t *testing.T) {
+	l := &testLogger{}
+	candidates := []types.FinalResult{{IP: "192.0.2.1", Latency: "1ms", RawLatency: 1}}
+	RunDeepTest(context.Background(),
+		ScanConfig{SniDomain: "example.com", MinSpeed: math.NaN(), ScanTimeout: 1, SpeedTimeout: 1},
+		1, candidates, l)
+	if !l.contains("已使用默认值 5") {
+		t.Fatalf("NaN MinSpeed 应兜底为默认值 5 并告警, got: %v", l.msgs)
 	}
 }
 
@@ -405,7 +755,7 @@ func TestCheckWSConnections_CanceledContext(t *testing.T) {
 
 	// 回归保护：中断路径不得触发 SaveNotWork（写 cwd 下 notwork.json）。
 	// 若实现回退为"忽略 ctx 跑完全部 IP"，该文件会被创建，测试结束后清理
-	// （连同 WithFileLock 产生的锁文件）。
+	// （连同 WithFileLockTimeout 产生的锁文件）。
 	const notworkPath = "notwork.json"
 	_, preErr := os.Stat(notworkPath)
 	preExists := preErr == nil

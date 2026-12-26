@@ -33,7 +33,7 @@ func runScan(ctx context.Context, cancel context.CancelFunc, conf scanner.ScanCo
 	}()
 
 	// 打印启动参数预览（可选）
-	fmt.Printf("🎯 开始扫描任务...\n")
+	fmt.Println("🎯 开始扫描任务...")
 	fmt.Printf("   [文件]: %s  [并发]: %d  [抽样]: %d/段  [目标]: %s\n", conf.FilePath, conf.NThreads, conf.TestNum, conf.SniDomain)
 	if conf.IPv6FilePath != "" {
 		fmt.Printf("   [IPv6]: %s\n", conf.IPv6FilePath)
@@ -43,13 +43,13 @@ func runScan(ctx context.Context, cancel context.CancelFunc, conf scanner.ScanCo
 		fmt.Printf("   [黑名单]: %s（读取过滤 + 失败写入）\n\n", conf.BlacklistPath)
 	}
 
-	// 对 IP 段进行随机抽样。err 非 nil 表示读取/下载/黑名单等
-	// 基础性失败（具体原因已由 ParseIP 通过 logger 输出），直接退出；
-	// err 为 nil 但总数为 0 则是"文件为空/条目全部无效/全部被黑名单过滤"，
-	// 两种情况的消息必须区分，避免误导。
+	// 对 IP 段进行随机抽样。perr 非 nil 表示读取/下载/黑名单等
+	// 基础性失败（具体原因已由 ParseIP 通过 logger 输出）：此处不立即退出，
+	// 仅告警后继续——若配置了 --ipv6-file，IPv4 失败后仍尝试 IPv6 列表，
+	// 合并后在下方统一判断总数，两者都不可用才退出。
 	ipGroups, actualTaskCount, perr := utils.ParseIP(ctx, conf.FilePath, conf.TestNum, conf.IPListSHA256, conf.BlacklistPath, cliLogger)
 	if perr != nil {
-		return
+		printErr("⚠️ IPv4 列表 [%s] 解析失败：%v\n", conf.FilePath, perr)
 	}
 
 	// 可选：--ipv6-file 追加 IPv6 地址列表，与 IPv4 列表合并扫描。
@@ -61,7 +61,7 @@ func runScan(ctx context.Context, cancel context.CancelFunc, conf scanner.ScanCo
 		v6Groups, v6Count, v6err := utils.ParseIP6(ctx, v6File, conf.TestNum, conf.IPv6ListSHA256, conf.BlacklistPath, cliLogger)
 		switch {
 		case v6err != nil:
-			fmt.Printf("⚠️ IPv6 列表 [%s] 解析失败：%v\n", v6File, v6err)
+			printErr("⚠️ IPv6 列表 [%s] 解析失败：%v\n", v6File, v6err)
 		case v6Count > 0:
 			ipGroups = append(ipGroups, v6Groups...)
 			actualTaskCount += v6Count
@@ -72,16 +72,26 @@ func runScan(ctx context.Context, cancel context.CancelFunc, conf scanner.ScanCo
 	}
 
 	if actualTaskCount <= 0 {
-		if conf.BlacklistPath != "" {
+		switch {
+		case perr != nil:
+			// IPv4 解析失败（原因见上方日志）且未获得可用 IPv6 地址
+			fmt.Println("IPv4 列表解析失败，且没有可扫描的 IPv6 地址，结束扫描！")
+		case conf.BlacklistPath != "":
 			fmt.Println("没有可扫描的 IP（文件为空，或条目全部无效/被黑名单过滤），结束扫描！")
-		} else {
+		default:
 			fmt.Println("没有可扫描的 IP（文件为空，或条目全部无效），结束扫描！")
 		}
 		return
 	}
 
 	// 扫描延迟（worker 数/域名/延迟阈值均在 conf 内，单一来源）
-	finalResults := scanner.RunScanPool(ctx, conf, ipGroups, actualTaskCount, cliLogger)
+	finalResults, serr := scanner.RunScanPool(ctx, conf, ipGroups, actualTaskCount, cliLogger)
+	if serr != nil {
+		// 无效测试地址等基础性失败终止：原因已由 RunScanPool 通过 logger 输出。
+		// 必须在此返回，不得落入下方"没有任何 IP 通过测试"的诊断分支——
+		// 否则会把无效域名误报为移动网络封锁/CDN 未开启等误导性结论。
+		return
+	}
 
 	// 停止检查（Esc 或 Ctrl+C/SIGTERM 等信号取消 ctx）：扫描阶段只完成
 	// 连通性/延迟筛选，尚未进行下载速度测试，因此中断后没有任何"下载速度
@@ -136,24 +146,34 @@ func runScan(ctx context.Context, cancel context.CancelFunc, conf scanner.ScanCo
 		}
 	}
 
-	// 假设结果已经存储在 finalSorted 切片中
 	if len(finalSorted) > 0 {
 		// 只有当搜到的 IP 数量大于 0 时，才覆盖旧的 result.json
+		csvOK := true
 		if err := utils.SaveToCSV(conf.OutPrefix+".csv", finalSorted); err != nil {
-			fmt.Printf("保存 CSV 失败: %v\n", err)
+			printErr("保存 CSV 失败: %v\n", err)
+			csvOK = false
 		}
+		jsonOK := true
 		if err := utils.SaveToJSON(conf.OutPrefix+".json", finalSorted); err != nil {
-			fmt.Printf("保存 JSON 失败: %v\n", err)
+			printErr("保存 JSON 失败: %v\n", err)
+			jsonOK = false
 		}
 		if conf.AppendMode {
 			err := utils.AppendToJSONFile(conf.JsonPath, finalSorted, cliLogger)
 			if err != nil {
-				fmt.Printf("保存文件失败: %v\n", err)
+				printErr("保存文件失败: %v\n", err)
 			} else {
 				fmt.Printf("\n结果已追加至: %s\n", conf.JsonPath)
 			}
 		}
-		fmt.Printf("\n结果已保存至 %s.csv 和 %s.json\n", conf.OutPrefix, conf.OutPrefix)
+		// 两个结果文件都保存成功才打印成功提示：磁盘满/权限不足等失败已经
+		// printErr 输出到 stderr，若无条件在 stdout 打印"已保存"，用户会看到
+		// 自相矛盾的输出（stderr 报错 + stdout 报成功）；失败时明确提示。
+		if csvOK && jsonOK {
+			fmt.Printf("\n结果已保存至 %s.csv 和 %s.json\n", conf.OutPrefix, conf.OutPrefix)
+		} else {
+			printErr("部分结果未保存，请检查上方错误信息\n")
+		}
 	} else {
 		if stopped {
 			fmt.Println("\n本次中断前未测得下载速度正常的节点，保留旧的配置文件。")
@@ -162,8 +182,10 @@ func runScan(ctx context.Context, cancel context.CancelFunc, conf scanner.ScanCo
 		}
 	}
 
-	fmt.Println("\n✅ 最终优选建议:")
+	// 与上方"✅ 优选后的 IP:"标题同条件：仅在有结果时打印建议标题，
+	// 避免空结果时"✅ 最终优选建议:"与"未搜到优质 IP"自相矛盾。
 	if len(finalSorted) > 0 {
+		fmt.Println("\n✅ 最终优选建议:")
 		fmt.Printf("最佳 IP: [%s] | 预估带宽: %.2f MB/s\n", finalSorted[0].IP, finalSorted[0].DownloadMBs)
 	}
 	// 键盘监听协程的退出（cancel + 等待 keyDone）由 runScan 开头的 defer 处理，

@@ -16,7 +16,7 @@ func runDownload(ctx context.Context, conf scanner.ScanConfig) {
 	fmt.Printf("正在下载 v5-result (release tag: %s)\n", conf.V5Tag)
 	targetURL, uerr := utils.GetDownloadURL("https://github.com/gzjjjfree/v5-result/releases/download", conf.V5Tag, "v5-result")
 	if uerr != nil {
-		fmt.Printf("❌ %v\n", uerr)
+		printErr("❌ %v\n", uerr)
 		return
 	}
 	fileName := path.Base(targetURL)
@@ -24,7 +24,7 @@ func runDownload(ctx context.Context, conf scanner.ScanConfig) {
 	// 1. 获取可执行文件所在的目录
 	exePath, err := os.Executable()
 	if err != nil {
-		fmt.Printf("无法获取可执行文件路径: %v\n", err)
+		printErr("无法获取可执行文件路径: %v\n", err)
 		return
 	}
 	exeDir := filepath.Dir(exePath) // 获取 /home/.../build/bin 这个目录
@@ -40,8 +40,7 @@ func runDownload(ctx context.Context, conf scanner.ScanConfig) {
 	expectedSHA256 := conf.V5SHA256
 	if expectedSHA256 == "" {
 		if digest, derr := utils.FetchGitHubAssetDigest(ctx, "gzjjjfree/v5-result", conf.V5Tag, fileName); derr != nil {
-			fmt.Printf("❌ 无法获取官方校验和 (%v)，且未指定 --v5-sha256，拒绝下载\n", derr)
-			fmt.Println("请通过 --v5-sha256 <sha256> 显式提供该 release 资产的校验和后重试")
+			printErr("❌ 无法获取官方校验和 (%v)，且未指定 --v5-sha256，拒绝下载\n请通过 --v5-sha256 <sha256> 显式提供该 release 资产的校验和后重试\n", derr)
 			return
 		} else {
 			expectedSHA256 = digest
@@ -50,7 +49,7 @@ func runDownload(ctx context.Context, conf scanner.ScanConfig) {
 	}
 
 	if derr := utils.DownloadVerifiedExecutable(ctx, targetURL, fullPath, expectedSHA256, cliLogger); derr != nil {
-		fmt.Printf("下载失败: %v\n", derr)
+		printErr("下载失败: %v\n", derr)
 		return
 	}
 	fmt.Println(DownloadMsg)

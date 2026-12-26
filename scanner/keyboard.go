@@ -3,6 +3,7 @@ package scanner
 import (
 	"context"
 	"fmt"
+	"os"
 
 	"github.com/eiannone/keyboard"
 )
@@ -26,7 +27,8 @@ func ListenForStopKey(ctx context.Context, cancel context.CancelFunc, done chan 
 
 	events, err := keyboard.GetKeys(10)
 	if err != nil {
-		fmt.Println("无法初始化键盘监听:", err)
+		// 错误信息写 stderr，与 CLI 约定一致（stdout 承载正常输出）
+		fmt.Fprintln(os.Stderr, "无法初始化键盘监听:", err)
 		// 边界情况：initConsole 可能在设置原始模式后、完全初始化前失败，
 		// 此时终端已处于原始模式。尝试调用 Close() 恢复（若库内部未启动
 		// 则 Close 为 no-op，不会报错），确保终端状态一致。
@@ -54,6 +56,12 @@ func ListenForStopKey(ctx context.Context, cancel context.CancelFunc, done chan 
 						continue
 					}
 					// 键盘读取失败：停止扫描，否则用户将无法再用 Esc 停止。
+					//
+					// 有意取舍（刻意保留，勿改）：终端瞬时故障（如 SSH 抖动、
+					// 终端模式异常）产生的读取错误同样会 cancel() 整个扫描上下文，
+					// 导致长时间扫描被意外中断。权衡在于：键盘监听失效后用户
+					// 无法再用 Esc 优雅停止，若继续扫描将只能靠杀进程中断，
+					// 结果可能无法保存。因此宁可中断扫描也不让扫描失控运行。
 					select {
 					case <-ctx.Done():
 					default:

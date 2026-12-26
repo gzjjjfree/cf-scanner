@@ -1,10 +1,6 @@
 package scanner
 
-import (
-	"context"
-	"testing"
-	"time"
-)
+import "testing"
 
 func TestExtractHost(t *testing.T) {
 	tests := []struct {
@@ -56,12 +52,26 @@ func TestParseHostURLStripsPortAndKeepsPath(t *testing.T) {
 	}
 }
 
-func TestScanIPInvalidDomainDoesNotPanic(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-	defer cancel()
-
-	// 非法 URL 应提前返回 false，不应在 url.Parse 后对 nil 取值
-	if res := ScanIP(ctx, "192.0.2.1", "http://[::1", 500*time.Millisecond, 1000); res.IsSuccess {
-		t.Error("非法域名不应返回成功")
+func TestSniPort(t *testing.T) {
+	tests := []struct {
+		in   string
+		want string
+	}{
+		{"example.com", ""},
+		{"example.com:8443", "8443"},
+		{"example.com:443", "443"},
+		{"example.com:8443/path?q=1", "8443"},
+		{"https://example.com:8443/api/file?x=1", "8443"},
+		{"http://user:pass@example.com:80/path", "80"},
+		{"https://[2001:db8::1]:8443/path", "8443"},
+		{"[::1]:443", "443"},
+		{"2001:db8::1", ""},
+		{"speed.cloudflare.com/__down?bytes=100000000", ""},
+		{"bad input", ""}, // 解析失败时尽力返回空串
+	}
+	for _, tt := range tests {
+		if got := sniPort(tt.in); got != tt.want {
+			t.Errorf("sniPort(%q) = %q, want %q", tt.in, got, tt.want)
+		}
 	}
 }
