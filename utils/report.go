@@ -88,10 +88,22 @@ var appendJSONMu sync.Mutex
 //
 // 写入先写同目录临时文件再 os.Rename 覆盖目标，目标文件始终是完整的 JSON
 // 数组；写入中途进程崩溃也不会留下半截文件。
+//
+// 读-改-写受两层锁保护：进程内 appendJSONMu（同进程并发）+
+// fileutil.WithFileLock 的跨进程 flock（多实例同时写同一文件），
+// 防止 okresult.json 被并发写坏。
 func AppendToJSONFile(path string, newResults []types.FinalResult, l types.Logger) error {
 	appendJSONMu.Lock()
 	defer appendJSONMu.Unlock()
 
+	return fileutil.WithFileLock(path, func() error {
+		return appendJSONEntries(path, newResults, l)
+	})
+}
+
+// appendJSONEntries 是 AppendToJSONFile 的读-改-写实现
+// （调用方必须已持有进程内锁与文件锁）。
+func appendJSONEntries(path string, newResults []types.FinalResult, l types.Logger) error {
 	var existingData []map[string]interface{}
 
 	// 尝试读取现有文件

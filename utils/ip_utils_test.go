@@ -46,6 +46,7 @@ func TestBuildIPGroupsSkipsInvalidEntriesAndLogsThem(t *testing.T) {
 		false,
 		3,
 		map[string]struct{}{},
+		true,
 		logger,
 	)
 
@@ -73,6 +74,7 @@ func TestBuildIPGroupsRejectsEntriesWithPort(t *testing.T) {
 		false,
 		3,
 		map[string]struct{}{},
+		true,
 		logger,
 	)
 	if len(invalid) != 2 {
@@ -97,7 +99,7 @@ func TestParseIPAllInvalidEntries(t *testing.T) {
 	}
 
 	logger := &testLogger{}
-	groups, count, perr := ParseIP(context.Background(), "ip.txt", 3, "", logger)
+	groups, count, perr := ParseIP(context.Background(), "ip.txt", 3, "", "notwork.json", logger)
 	if perr != nil {
 		t.Fatalf("条目全部无效属于\"无可用 IP\"而非读取失败，不应返回 error: %v", perr)
 	}
@@ -123,7 +125,7 @@ func TestParseIPMixedEntriesSkipsOnlyInvalidOnes(t *testing.T) {
 	}
 
 	logger := &testLogger{}
-	groups, count, _ := ParseIP(context.Background(), "ip.txt", 3, "", logger)
+	groups, count, _ := ParseIP(context.Background(), "ip.txt", 3, "", "notwork.json", logger)
 	if len(groups) != 2 || count != 4 {
 		t.Fatalf("groups/count = %v/%d, want 2 groups/4 IPs", groups, count)
 	}
@@ -153,7 +155,7 @@ func TestParseIPDownloadsToCustomPath(t *testing.T) {
 	}
 
 	logger := &testLogger{}
-	groups, count, _ := ParseIP(context.Background(), target, 3, "", logger)
+	groups, count, _ := ParseIP(context.Background(), target, 3, "", "notwork.json", logger)
 	if count != 4 {
 		t.Fatalf("count = %d, want 4", count)
 	}
@@ -201,7 +203,7 @@ func TestParseIPRejectsDownloadWithWrongDigest(t *testing.T) {
 	serveIPList(t, content)
 
 	logger := &testLogger{}
-	groups, count, perr := ParseIP(context.Background(), "ip.txt", 3, strings.Repeat("0", 64), logger)
+	groups, count, perr := ParseIP(context.Background(), "ip.txt", 3, strings.Repeat("0", 64), "notwork.json", logger)
 	if perr == nil {
 		t.Fatal("ParseIP should return an error on checksum mismatch")
 	}
@@ -227,7 +229,7 @@ func TestParseIPDownloadsWithMatchingDigest(t *testing.T) {
 	digest := serveIPList(t, content)
 
 	logger := &testLogger{}
-	groups, count, _ := ParseIP(context.Background(), "ip.txt", 3, digest, logger)
+	groups, count, _ := ParseIP(context.Background(), "ip.txt", 3, digest, "notwork.json", logger)
 	if count != 4 || len(groups) != 2 {
 		t.Fatalf("count/groups = %d/%d, want 4/2", count, len(groups))
 	}
@@ -260,7 +262,7 @@ func TestParseIPRejectsMalformedDigestWithoutDownloading(t *testing.T) {
 	}
 
 	logger := &testLogger{}
-	groups, count, perr := ParseIP(context.Background(), "ip.txt", 3, "not-a-digest", logger)
+	groups, count, perr := ParseIP(context.Background(), "ip.txt", 3, "not-a-digest", "notwork.json", logger)
 	if perr == nil {
 		t.Fatal("ParseIP should return an error on malformed digest")
 	}
@@ -288,7 +290,7 @@ func TestParseIPAbortsOnCorruptedBlacklist(t *testing.T) {
 	}
 
 	logger := &testLogger{}
-	groups, count, perr := ParseIP(context.Background(), "ip.txt", 3, "", logger)
+	groups, count, perr := ParseIP(context.Background(), "ip.txt", 3, "", "notwork.json", logger)
 	if perr == nil {
 		t.Fatal("ParseIP should return an error on corrupted blacklist")
 	}
@@ -309,7 +311,7 @@ func TestParseIPProceedsWhenBlacklistFileMissing(t *testing.T) {
 	}
 
 	logger := &testLogger{}
-	groups, count, _ := ParseIP(context.Background(), "ip.txt", 3, "", logger)
+	groups, count, _ := ParseIP(context.Background(), "ip.txt", 3, "", "notwork.json", logger)
 	if count != 2 || len(groups) != 1 {
 		t.Fatalf("count/groups = %d/%v, want 2/1 group", count, groups)
 	}
@@ -338,12 +340,113 @@ func TestParseIPFiltersBlacklistedIPs(t *testing.T) {
 	}
 
 	logger := &testLogger{}
-	groups, count, _ := ParseIP(context.Background(), "ip.txt", 3, "", logger)
+	groups, count, _ := ParseIP(context.Background(), "ip.txt", 3, "", "notwork.json", logger)
 	if count != 1 {
 		t.Fatalf("count = %d, want 1 (blacklisted 192.0.2.1 should be filtered)", count)
 	}
 	if len(groups) != 1 || len(groups[0]) != 1 || groups[0][0] != "192.0.2.2" {
 		t.Fatalf("groups = %v, want [[192.0.2.2]]", groups)
+	}
+}
+
+// 黑名单功能关闭（默认语义）：blacklistPath 为空时不读取/过滤黑名单，
+// 已标记失效的 IP 照常进入扫描结果；抽样日志也不提示"已剔除黑名单"。
+func TestParseIPBlacklistDisabledKeepsAllIPs(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	if err := os.WriteFile("ip.txt", []byte("192.0.2.0/30\n"), 0o644); err != nil {
+		t.Fatalf("write ip.txt: %v", err)
+	}
+	data, err := json.Marshal([]notwork.Entry{
+		{Address: "192.0.2.1", AddedAt: time.Now()},
+	})
+	if err != nil {
+		t.Fatalf("marshal blacklist: %v", err)
+	}
+	if err := os.WriteFile("notwork.json", data, 0o644); err != nil {
+		t.Fatalf("write notwork.json: %v", err)
+	}
+
+	logger := &testLogger{}
+	groups, count, perr := ParseIP(context.Background(), "ip.txt", 3, "", "", logger)
+	if perr != nil {
+		t.Fatalf("ParseIP should not fail when blacklist disabled: %v", perr)
+	}
+	if count != 2 || len(groups) != 1 || len(groups[0]) != 2 {
+		t.Fatalf("count/groups = %d/%v, want 2/1 group (blacklist must not filter)", count, groups)
+	}
+	for _, msg := range logger.msgs {
+		if strings.Contains(msg, "已剔除黑名单") {
+			t.Fatalf("blacklist disabled should not log 已剔除黑名单, got: %v", logger.msgs)
+		}
+	}
+}
+
+// 黑名单功能关闭（默认语义）：即使 cwd 存在损坏的 notwork.json，
+// 未指定 --blacklist-path 时不读取该文件，扫描不受影响。
+func TestParseIPBlacklistDisabledIgnoresCorruptedFile(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	if err := os.WriteFile("ip.txt", []byte("192.0.2.0/30\n"), 0o644); err != nil {
+		t.Fatalf("write ip.txt: %v", err)
+	}
+	if err := os.WriteFile("notwork.json", []byte("{ not json"), 0o644); err != nil {
+		t.Fatalf("write notwork.json: %v", err)
+	}
+
+	logger := &testLogger{}
+	groups, count, perr := ParseIP(context.Background(), "ip.txt", 3, "", "", logger)
+	if perr != nil {
+		t.Fatalf("corrupted blacklist must not abort scan when disabled: %v", perr)
+	}
+	if count != 2 || len(groups) != 1 {
+		t.Fatalf("count/groups = %d/%v, want 2/1 group", count, groups)
+	}
+	for _, msg := range logger.msgs {
+		if strings.Contains(msg, "读取黑名单") || strings.Contains(msg, "扫描已终止") {
+			t.Fatalf("blacklist disabled should not log blacklist errors, got: %v", logger.msgs)
+		}
+	}
+}
+
+// --blacklist-path 指定自定义路径：过滤生效于该路径而非默认 notwork.json，
+// cwd 下的 notwork.json 即使存在也不被读取。
+func TestParseIPUsesCustomBlacklistPath(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	if err := os.WriteFile("ip.txt", []byte("192.0.2.0/30\n"), 0o644); err != nil {
+		t.Fatalf("write ip.txt: %v", err)
+	}
+	// 自定义黑名单：拉黑 .1
+	custom, err := json.Marshal([]notwork.Entry{
+		{Address: "192.0.2.1", AddedAt: time.Now()},
+	})
+	if err != nil {
+		t.Fatalf("marshal custom blacklist: %v", err)
+	}
+	if err := os.WriteFile("custom-bl.json", custom, 0o644); err != nil {
+		t.Fatalf("write custom-bl.json: %v", err)
+	}
+	// cwd 下的默认文件名黑名单：拉黑 .2——未指定该路径时不得生效
+	defaultBL, err := json.Marshal([]notwork.Entry{
+		{Address: "192.0.2.2", AddedAt: time.Now()},
+	})
+	if err != nil {
+		t.Fatalf("marshal default blacklist: %v", err)
+	}
+	if err := os.WriteFile("notwork.json", defaultBL, 0o644); err != nil {
+		t.Fatalf("write notwork.json: %v", err)
+	}
+
+	logger := &testLogger{}
+	groups, count, perr := ParseIP(context.Background(), "ip.txt", 3, "", "custom-bl.json", logger)
+	if perr != nil {
+		t.Fatalf("ParseIP failed: %v", perr)
+	}
+	// /30 剔除网络/广播地址后可用地址为 .1/.2：自定义黑名单拉黑 .1 后
+	// 仅剩 .2；notwork.json 拉黑的 .2 不参与过滤（未指定该路径）
+	if count != 1 || len(groups) != 1 || len(groups[0]) != 1 || groups[0][0] != "192.0.2.2" {
+		t.Fatalf("count/groups = %d/%v, want 1/[[192.0.2.2]] (custom path only)", count, groups)
 	}
 }
 
@@ -432,6 +535,7 @@ func TestBuildIPGroupsLargeCIDRSamplesWithoutExpanding(t *testing.T) {
 		false,
 		500,
 		map[string]struct{}{},
+		true,
 		logger,
 	)
 	if len(invalid) != 0 {
@@ -469,6 +573,7 @@ func TestBuildIPGroupsNonPositiveTestCountSamplesLargeSpan(t *testing.T) {
 		false,
 		0,
 		map[string]struct{}{},
+		true,
 		logger,
 	)
 	if len(invalid) != 0 {
@@ -494,6 +599,7 @@ func TestBuildIPGroupsNonPositiveTestCountExpandsSmallSpan(t *testing.T) {
 		false,
 		-1,
 		map[string]struct{}{},
+		true,
 		logger,
 	)
 	if count != 2 || len(groups) != 1 || groups[0][0] != "192.0.2.1" || groups[0][1] != "192.0.2.2" {
@@ -589,7 +695,7 @@ func TestParseIPLargeCIDREndToEnd(t *testing.T) {
 	}
 
 	logger := &testLogger{}
-	groups, count, _ := ParseIP(context.Background(), "ip.txt", 500, "", logger)
+	groups, count, _ := ParseIP(context.Background(), "ip.txt", 500, "", "notwork.json", logger)
 	if len(groups) != 1 {
 		t.Fatalf("groups = %d, want 1", len(groups))
 	}
@@ -687,7 +793,7 @@ func TestParseIPAbortsOnMalformedJSONFile(t *testing.T) {
 	}
 
 	logger := &testLogger{}
-	groups, count, perr := ParseIP(context.Background(), "ip.txt", 3, "", logger)
+	groups, count, perr := ParseIP(context.Background(), "ip.txt", 3, "", "notwork.json", logger)
 	if perr == nil {
 		t.Fatal("ParseIP should return an error on malformed JSON file")
 	}
@@ -715,6 +821,7 @@ func TestBuildIPGroupsIPv6(t *testing.T) {
 		false,
 		10,
 		map[string]struct{}{},
+		true,
 		logger,
 	)
 	if len(invalid) != 1 || invalid[0] != "bogus::gg" {
@@ -756,7 +863,7 @@ func TestParseIPMixedV4V6EndToEnd(t *testing.T) {
 	}
 
 	logger := &testLogger{}
-	groups, count, _ := ParseIP(context.Background(), "ip.txt", 3, "", logger)
+	groups, count, _ := ParseIP(context.Background(), "ip.txt", 3, "", "notwork.json", logger)
 	if count != 4 || len(groups) != 2 {
 		t.Fatalf("count/groups = %d/%d, want 4/2", count, len(groups))
 	}
@@ -790,7 +897,7 @@ func TestParseIPFiltersBlacklistedIPv6Normalized(t *testing.T) {
 	}
 
 	logger := &testLogger{}
-	groups, count, _ := ParseIP(context.Background(), "ip.txt", 3, "", logger)
+	groups, count, _ := ParseIP(context.Background(), "ip.txt", 3, "", "notwork.json", logger)
 	if count != 1 {
 		t.Fatalf("count = %d, want 1 (黑名单 2001:0DB8::1 应过滤 2001:db8::1)", count)
 	}
@@ -820,7 +927,7 @@ func TestParseIP6DownloadsIPv6List(t *testing.T) {
 	}
 
 	logger := &testLogger{}
-	groups, count, _ := ParseIP6(context.Background(), "ipv6.txt", 3, "", logger)
+	groups, count, _ := ParseIP6(context.Background(), "ipv6.txt", 3, "", "notwork.json", logger)
 	if gotURL != IPv6ListURL {
 		t.Fatalf("download URL = %q, want %q", gotURL, IPv6ListURL)
 	}
@@ -849,7 +956,7 @@ func TestParseIP6FullCloudflareListSamples(t *testing.T) {
 	}
 
 	logger := &testLogger{}
-	groups, count, _ := ParseIP6(context.Background(), "ipv6.txt", 3, "", logger)
+	groups, count, _ := ParseIP6(context.Background(), "ipv6.txt", 3, "", "notwork.json", logger)
 	if len(groups) != 6 {
 		t.Fatalf("groups = %d, want 6", len(groups))
 	}

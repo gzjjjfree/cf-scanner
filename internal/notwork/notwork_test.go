@@ -22,7 +22,7 @@ func writeEntries(t *testing.T, path string, entries []Entry) {
 }
 
 func TestLoadMissingFileReturnsEmptyMap(t *testing.T) {
-	path := filepath.Join(t.TempDir(), DefaultPath)
+	path := filepath.Join(t.TempDir(), "notwork.json")
 	got, err := Load(path, time.Now())
 	if err != nil {
 		t.Fatalf("Load on missing file should succeed with an empty map, got error: %v", err)
@@ -33,7 +33,7 @@ func TestLoadMissingFileReturnsEmptyMap(t *testing.T) {
 }
 
 func TestLoadCorruptedFileReturnsError(t *testing.T) {
-	path := filepath.Join(t.TempDir(), DefaultPath)
+	path := filepath.Join(t.TempDir(), "notwork.json")
 	if err := os.WriteFile(path, []byte("{ not json"), 0o644); err != nil {
 		t.Fatalf("write corrupted file: %v", err)
 	}
@@ -43,7 +43,7 @@ func TestLoadCorruptedFileReturnsError(t *testing.T) {
 }
 
 func TestLoadExpiresEntriesAndLegacyFormat(t *testing.T) {
-	path := filepath.Join(t.TempDir(), DefaultPath)
+	path := filepath.Join(t.TempDir(), "notwork.json")
 	now := time.Now()
 	writeEntries(t, path, []Entry{
 		{Address: "10.0.0.1", AddedAt: now.Add(-time.Hour)},
@@ -66,7 +66,7 @@ func TestLoadExpiresEntriesAndLegacyFormat(t *testing.T) {
 }
 
 func TestAddDedupePruneAndCap(t *testing.T) {
-	path := filepath.Join(t.TempDir(), DefaultPath)
+	path := filepath.Join(t.TempDir(), "notwork.json")
 	now := time.Now()
 
 	// 一个有效条目、一个已过期条目。
@@ -114,7 +114,7 @@ func TestAddDedupePruneAndCap(t *testing.T) {
 }
 
 func TestAddCapKeepsNewestEntries(t *testing.T) {
-	path := filepath.Join(t.TempDir(), DefaultPath)
+	path := filepath.Join(t.TempDir(), "notwork.json")
 	now := time.Now()
 
 	entries := make([]Entry, 0, MaxEntries)
@@ -147,7 +147,7 @@ func TestAddCapKeepsNewestEntries(t *testing.T) {
 }
 
 func TestAddConcurrentNoLostUpdates(t *testing.T) {
-	path := filepath.Join(t.TempDir(), DefaultPath)
+	path := filepath.Join(t.TempDir(), "notwork.json")
 	const workers, perWorker = 20, 25
 
 	var wg sync.WaitGroup
@@ -183,7 +183,7 @@ func TestAddConcurrentNoLostUpdates(t *testing.T) {
 }
 
 func TestAddCorruptedFileIsNotOverwritten(t *testing.T) {
-	path := filepath.Join(t.TempDir(), DefaultPath)
+	path := filepath.Join(t.TempDir(), "notwork.json")
 	const corrupted = "{ this is not json"
 	if err := os.WriteFile(path, []byte(corrupted), 0644); err != nil {
 		t.Fatalf("write corrupted file: %v", err)
@@ -226,7 +226,7 @@ func TestNormalizeAddress(t *testing.T) {
 // 形式只能记录一条（去重），且 Load 返回的键为规范形式，确保与抽样
 // 结果（ip.String() 规范形式）的黑名单过滤能够命中。
 func TestAddLoadNormalizeIPv6Forms(t *testing.T) {
-	path := filepath.Join(t.TempDir(), DefaultPath)
+	path := filepath.Join(t.TempDir(), "notwork.json")
 	now := time.Now()
 
 	// 三个文本形式是同一地址：只应新增 1 条。

@@ -14,13 +14,29 @@ import (
 	"github.com/schollz/progressbar/v3"
 )
 
+// scanQueueBuffer / resultsBuffer 是扫描阶段任务与结果 channel 的缓冲区大小：
+// 缓冲让投放协程与 worker 解耦（worker 忙时投放可暂存任务），200 在内存
+// 占用（每条仅一个 IP 字符串/一个小结构体）与吞吐之间取得平衡。
+const (
+	scanQueueBuffer = 200
+	resultsBuffer   = 200
+)
+
 // RunScanPool 启动并发扫描。conf 为启动阶段构建好的只读配置（按值传入），
 // 运行期不再修改，无需锁保护。worker 数/目标域名/延迟阈值直接取自
 // conf.NThreads/conf.SniDomain/conf.MaxLatency，不再重复传参（避免两个真相来源漂移）；
 // total 为待扫描 IP 总数，由调用方统计（仅用于进度条）。
 func RunScanPool(ctx context.Context, conf ScanConfig, ipGroups [][]string, total int, l types.Logger) []types.FinalResult {
-	jobs := make(chan string, 200)
-	resultsChan := make(chan types.FinalResult, 200)
+	// 预解析 SNI 主机名（P2 优化）：避免每个 IP 重复 url.Parse。
+	// 非法域名在此一次性失败并告警，而不是逐 IP 静默失败。
+	sni, serr := extractHost(conf.SniDomain)
+	if serr != nil {
+		l.WriteLog(fmt.Sprintf("⚠️ 测试地址 %q 无效: %v，扫描终止\n", conf.SniDomain, serr))
+		return nil
+	}
+
+	jobs := make(chan string, scanQueueBuffer)
+	resultsChan := make(chan types.FinalResult, resultsBuffer)
 	var wg sync.WaitGroup
 
 	var bar *progressbar.ProgressBar
@@ -60,8 +76,8 @@ func RunScanPool(ctx context.Context, conf ScanConfig, ipGroups [][]string, tota
 					if !ok {
 						return
 					}
-					// 执行扫描（目标域名/延迟阈值取自 conf，与 flag 单一来源）
-					res := ScanIP(ctx, ip, conf.SniDomain, scanTimeout, conf.MaxLatency)
+					// 执行扫描（SNI 已预解析，延迟阈值取自 conf，与 flag 单一来源）
+					res := scanIPWithSNI(ctx, ip, sni, scanTimeout, conf.MaxLatency)
 
 					// 再次检查，防止在 ScanIP 完成期间 ctx 被取消
 					if ctx.Err() != nil {
@@ -142,6 +158,14 @@ func RunDeepTest(ctx context.Context, conf ScanConfig, outCount int, finalResult
 		return nil
 	}
 
+	// 预解析测速目标（P2 优化）：避免每个 IP 重复 url.Parse。
+	// 非法域名在此一次性失败并告警，而不是逐 IP 报"无效的域名"。
+	u, hostDomain, perr := parseHostURL(conf.SniDomain)
+	if perr != nil {
+		l.WriteLog(fmt.Sprintf("⚠️ 测试地址 %q 无效: %v，测速终止\n", conf.SniDomain, perr))
+		return nil
+	}
+
 	var finalSorted []types.FinalResult
 	var invalidIPs []types.IPAddr
 	var mu sync.Mutex
@@ -158,6 +182,12 @@ func RunDeepTest(ctx context.Context, conf ScanConfig, outCount int, finalResult
 	if speedTimeout <= 0 {
 		speedTimeout = 5 * time.Second
 	}
+
+	// 共享测速 Transport（P1 优化）：整批测速复用一个传输层，连接池按
+	// URL 主机（各测速 IP:443）分键，不会跨 IP 串用连接。
+	// 拨号超时随测速总时长缩放（取一半，最低 1s），见 speedDialTimeout。
+	transport := newSpeedTransport(hostDomain, speedDialTimeout(speedTimeout))
+	defer transport.CloseIdleConnections()
 
 	// 共享进度条：显示已测完的 IP 数量（节流渲染，避免高并发下刷屏/闪烁）
 	loggerAdapter := logwriter.New(l)
@@ -191,7 +221,8 @@ func RunDeepTest(ctx context.Context, conf ScanConfig, outCount int, finalResult
 
 				// WS 检查与测速并发执行：避免两者耗时相加。
 				// WS 失败时 helper 会取消测速并返回 wsBlocked。
-				speed, err, wsBlocked := conf.runSpeedWithWSCheck(testCtx, bestIP, conf.SniDomain, speedTimeout, l)
+				// u/hostDomain/transport 为整批预解析与共享资源（P1/P2 优化）。
+				speed, err, wsBlocked := conf.runSpeedWithWSCheck(testCtx, bestIP, u, hostDomain, speedTimeout, transport, l)
 				bar.Add(1)
 
 				if wsBlocked {
@@ -265,8 +296,10 @@ func RunDeepTest(ctx context.Context, conf ScanConfig, outCount int, finalResult
 
 	if ctx.Err() != nil {
 		l.WriteLog("🛑 深度测速已手动停止")
-	} else {
-		SaveNotWork(invalidIPs, l)
+	} else if conf.BlacklistPath != "" {
+		SaveNotWork(conf.BlacklistPath, invalidIPs, l)
+	} else if len(invalidIPs) > 0 {
+		l.WriteLog(fmt.Sprintf("黑名单未启用（未指定 --blacklist-path），%d 个不可用 IP 未写入黑名单\n", len(invalidIPs)))
 	}
 
 	// 按速度再次排序

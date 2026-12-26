@@ -175,7 +175,9 @@ func downloadToFile(ctx context.Context, downloadURL, filename, expectedSHA256 s
 		progressbar.OptionThrottle(65*time.Millisecond),
 		progressbar.OptionShowCount(),
 		progressbar.OptionOnCompletion(func() {
-			fmt.Fprint(os.Stderr, "\n")
+			// 与进度条同一输出通道（logger）补换行，避免硬编码 stderr
+			// 导致换行与进度条内容分属两个流、终端上错位。
+			_, _ = loggerAdapter.Write([]byte("\n"))
 		}),
 		progressbar.OptionSpinnerType(14),
 		//progressbar.OptionFullWidth(),

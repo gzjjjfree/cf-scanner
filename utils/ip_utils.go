@@ -41,28 +41,35 @@ var downloadIPListFile ipListDownloader = func(ctx context.Context, url, filenam
 
 // ParseIP 读取 IPv4 地址列表文件（每行 CIDR/单 IP，或 JSON 格式）；
 // 文件不存在时自动下载 Cloudflare 官方 IPv4 列表（IPv4ListURL）到该路径后重新读取。
+// blacklistPath 为黑名单文件路径（--blacklist-path）：非空时读取并过滤其中的
+// 失效 IP；空串（默认）时黑名单功能关闭——不读取、不过滤、损坏文件也不中止。
 // error 非 nil 表示读取/下载/黑名单等基础性失败（原因已通过 logger 输出），
 // 此时返回 nil/0；error 为 nil 且返回 0 个 IP 表示文件本身没有可扫描条目
 // （为空/条目全部无效/全部被黑名单过滤），调用方可据此区分两类消息。
-func ParseIP(ctx context.Context, ipFile string, testCount int, expectedSHA256 string, l types.Logger) ([][]string, int, error) {
-	return parseIP(ctx, ipFile, testCount, expectedSHA256, IPv4ListURL, l)
+func ParseIP(ctx context.Context, ipFile string, testCount int, expectedSHA256 string, blacklistPath string, l types.Logger) ([][]string, int, error) {
+	return parseIP(ctx, ipFile, testCount, expectedSHA256, IPv4ListURL, blacklistPath, l)
 }
 
 // ParseIP6 读取 IPv6 地址列表文件；文件不存在时自动下载 Cloudflare
 // 官方 IPv6 列表（IPv6ListURL）到该路径后重新读取。
-// 条目支持 IPv6 CIDR、单个 IPv6 地址及 JSON 格式，语义与 ParseIP 一致。
-func ParseIP6(ctx context.Context, ipFile string, testCount int, expectedSHA256 string, l types.Logger) ([][]string, int, error) {
-	return parseIP(ctx, ipFile, testCount, expectedSHA256, IPv6ListURL, l)
+// 条目支持 IPv6 CIDR、单个 IPv6 地址及 JSON 格式，语义与 ParseIP 一致
+// （含 blacklistPath 黑名单开关语义）。
+func ParseIP6(ctx context.Context, ipFile string, testCount int, expectedSHA256 string, blacklistPath string, l types.Logger) ([][]string, int, error) {
+	return parseIP(ctx, ipFile, testCount, expectedSHA256, IPv6ListURL, blacklistPath, l)
 }
 
-func parseIP(ctx context.Context, ipFile string, testCount int, expectedSHA256, downloadURL string, l types.Logger) ([][]string, int, error) {
-	// --- 新增：读取黑名单 ---
-	// 黑名单读取失败时必须中止：若退化为空黑名单继续扫描，
+func parseIP(ctx context.Context, ipFile string, testCount int, expectedSHA256, downloadURL, blacklistPath string, l types.Logger) ([][]string, int, error) {
+	// --- 读取黑名单（blacklistPath 为空时跳过：不读取、不过滤、不因损坏中止） ---
+	// 启用时黑名单读取失败必须中止：若退化为空黑名单继续扫描，
 	// 用户会以为过滤生效，实际已标记失效的 IP 全部被重新扫描。
-	blacklist, err := readBlacklist(notwork.DefaultPath)
-	if err != nil {
-		l.WriteLog(fmt.Sprintf("读取黑名单 %s 失败: %v\n黑名单文件损坏或无法读取，过滤功能无法生效，扫描已终止。\n请修复或删除 %s 后重试。\n", notwork.DefaultPath, err, notwork.DefaultPath))
-		return nil, 0, fmt.Errorf("读取黑名单失败: %w", err)
+	var blacklist map[string]struct{}
+	if blacklistPath != "" {
+		var err error
+		blacklist, err = readBlacklist(blacklistPath)
+		if err != nil {
+			l.WriteLog(fmt.Sprintf("读取黑名单 %s 失败: %v\n黑名单文件损坏或无法读取，过滤功能无法生效，扫描已终止。\n请修复或删除 %s 后重试。\n", blacklistPath, err, blacklistPath))
+			return nil, 0, fmt.Errorf("读取黑名单失败: %w", err)
+		}
 	}
 
 	// 读取并解析 IP 段文件
@@ -104,7 +111,7 @@ func parseIP(ctx context.Context, ipFile string, testCount int, expectedSHA256, 
 	}
 
 	// 每段分别取样
-	ipGroups, actualTaskCount, invalidEntries := buildIPGroups(cidrList, isJSONInput, testCount, blacklist, l)
+	ipGroups, actualTaskCount, invalidEntries := buildIPGroups(cidrList, isJSONInput, testCount, blacklist, blacklistPath != "", l)
 	if len(invalidEntries) > 0 {
 		l.WriteLog(fmt.Sprintf("IP 解析完成：共 %d 个条目，其中 %d 个格式错误条目已跳过（请检查 IP 文件）\n", len(cidrList), len(invalidEntries)))
 		if len(invalidEntries) == len(cidrList) {
@@ -126,12 +133,14 @@ const defaultSampleCount = 500
 // 大段不再全量展开：先把条目解析为可用 IP 区间（parseIPSpan，O(1)），
 // 区间超过抽样目标时直接在数值区间上按随机步长抽样（sampleRange，O(testCount) 内存），
 // 避免 /8 这类大段物化上千万个 IP 字符串（数百 MB 内存 + 长时间 GC 停顿）。
-func buildIPGroups(cidrList []string, isJSONInput bool, testCount int, blacklist map[string]struct{}, l types.Logger) ([][]string, int, []string) {
+// useBlacklist 为 false 时 blacklist 应为 nil（不过滤），抽样日志也不提示
+// "已剔除黑名单"，避免误导。
+func buildIPGroups(cidrList []string, isJSONInput bool, testCount int, blacklist map[string]struct{}, useBlacklist bool, l types.Logger) ([][]string, int, []string) {
 	var ipGroups [][]string
 	var invalidEntries []string
 
 	// testCount <= 0（直接调用兼容分支；CLI 入口经 ScanConfig.Check() 保证
-	// testCount ∈ [2, 5000]）：不再全量物化——大段（如 /8）会物化上千万个
+	// testCount ∈ [1, 5000]）：不再全量物化——大段（如 /8）会物化上千万个
 	// IP 导致 OOM。统一回退默认抽样数并记录告警，语义从"全量测试"改为
 	// "默认抽样"，对直接调用方是安全兜底而非静默行为变化。
 	target := uint64(testCount)
@@ -174,8 +183,12 @@ func buildIPGroups(cidrList []string, isJSONInput bool, testCount int, blacklist
 			ipGroups[0] = append(ipGroups[0], group...)
 			// l.WriteLog(fmt.Sprintf("JSON 输入: IP 段 [%v] 过滤后剩余 %v 个 IP (已剔除黑名单)\n", cidr, len(group)))
 		} else {
-			// 每个 ip 段分别取样
-			l.WriteLog(fmt.Sprintf("IP 段 [%v] 随机抽样数为: %v (已剔除黑名单)\n", cidr, len(group)))
+			// 每个 ip 段分别取样；黑名单禁用时不提示"已剔除黑名单"，避免误导
+			if useBlacklist {
+				l.WriteLog(fmt.Sprintf("IP 段 [%v] 随机抽样数为: %v (已剔除黑名单)\n", cidr, len(group)))
+			} else {
+				l.WriteLog(fmt.Sprintf("IP 段 [%v] 随机抽样数为: %v\n", cidr, len(group)))
+			}
 			// 二维切片 ipGroups 的每个切片都是一个 ip 段取样的结果
 			ipGroups = append(ipGroups, group)
 		}

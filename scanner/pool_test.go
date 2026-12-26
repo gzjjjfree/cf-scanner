@@ -388,7 +388,7 @@ func TestCheckWSAvailability_CanceledContext(t *testing.T) {
 // TestCheckWSConnections_CanceledContext 验证 ctx 取消（Ctrl+C/Esc）后
 // CheckWSConnections 立即返回包装 context.Canceled 的错误。立即取消时
 // 没有任何 IP 被确认检测（results 全为 wsCheckPending），因此不写
-// verified 结果文件、不写黑名单——未检测的 IP 不得被误判为"不可用"。
+// 黑名单——未检测的 IP 不得被误判为"不可用"。
 func TestCheckWSConnections_CanceledContext(t *testing.T) {
 	dir := t.TempDir()
 	okPath := filepath.Join(dir, "ok.json")
@@ -404,13 +404,15 @@ func TestCheckWSConnections_CanceledContext(t *testing.T) {
 	}
 
 	// 回归保护：中断路径不得触发 SaveNotWork（写 cwd 下 notwork.json）。
-	// 若实现回退为"忽略 ctx 跑完全部 IP"，该文件会被创建，测试结束后清理。
+	// 若实现回退为"忽略 ctx 跑完全部 IP"，该文件会被创建，测试结束后清理
+	// （连同 WithFileLock 产生的锁文件）。
 	const notworkPath = "notwork.json"
 	_, preErr := os.Stat(notworkPath)
 	preExists := preErr == nil
 	defer func() {
 		if !preExists {
 			_ = os.Remove(notworkPath)
+			_ = os.Remove(notworkPath + ".lock")
 		}
 	}()
 
@@ -431,43 +433,28 @@ func TestCheckWSConnections_CanceledContext(t *testing.T) {
 	if elapsed > 2*time.Second {
 		t.Fatalf("取消后应立即返回，实际耗时 %v", elapsed)
 	}
-	if _, err := os.Stat(okPath + ".verified"); !os.IsNotExist(err) {
-		t.Fatal("中断后不应写 verified 结果文件")
-	}
 }
 
-// TestFinalizeWSResults_PartialSave 验证三态汇总落盘（中断保留已检测部分）：
-// 可用（1）→ .verified，不可用（2）→ 黑名单，未检测（0）→ 两个文件都不出现。
+// TestFinalizeWSResults_PartialSave 验证三态汇总（中断保留已检测部分）：
+// 可用（1）→ 仅日志，不可用（2）→ 黑名单，未检测（0）→ 忽略。
 func TestFinalizeWSResults_PartialSave(t *testing.T) {
-	dir := t.TempDir()
-	verifiedPath := filepath.Join(dir, "ok.json.verified")
 	ips := []string{"1.1.1.1", "2.2.2.2", "3.3.3.3"}
 	results := []int8{wsCheckOK, wsCheckBad, wsCheckPending}
 
-	// 回归保护：SaveNotWork 写 cwd 下 notwork.json，测试后清理
+	// 回归保护：SaveNotWork 写 cwd 下 notwork.json，测试后清理（连同锁文件）
 	const notworkPath = "notwork.json"
 	_, preErr := os.Stat(notworkPath)
 	preExists := preErr == nil
 	defer func() {
 		if !preExists {
 			_ = os.Remove(notworkPath)
+			_ = os.Remove(notworkPath + ".lock")
 		}
 	}()
 
-	valid, invalid, unchecked := finalizeWSResults(ips, results, verifiedPath, &testLogger{})
+	valid, invalid, unchecked := finalizeWSResults(ips, results, "notwork.json", &testLogger{})
 	if valid != 1 || invalid != 1 || unchecked != 1 {
 		t.Fatalf("计数 = (%d, %d, %d), want (1, 1, 1)", valid, invalid, unchecked)
-	}
-
-	data, err := os.ReadFile(verifiedPath)
-	if err != nil {
-		t.Fatalf("读取 verified 文件失败: %v", err)
-	}
-	if !strings.Contains(string(data), "1.1.1.1") {
-		t.Errorf("verified 文件应包含可用 IP 1.1.1.1: %s", data)
-	}
-	if strings.Contains(string(data), "2.2.2.2") || strings.Contains(string(data), "3.3.3.3") {
-		t.Errorf("verified 文件不应包含不可用/未检测 IP: %s", data)
 	}
 
 	nwData, err := os.ReadFile(notworkPath)
@@ -479,5 +466,39 @@ func TestFinalizeWSResults_PartialSave(t *testing.T) {
 	}
 	if strings.Contains(string(nwData), "1.1.1.1") || strings.Contains(string(nwData), "3.3.3.3") {
 		t.Errorf("黑名单不应包含可用/未检测 IP: %s", nwData)
+	}
+}
+
+// TestFinalizeWSResults_BlacklistDisabled 验证黑名单功能关闭（默认语义）：
+// blacklistPath 为空时不可用 IP 不写入任何黑名单文件，且日志提示黑名单未启用。
+func TestFinalizeWSResults_BlacklistDisabled(t *testing.T) {
+	ips := []string{"1.1.1.1", "2.2.2.2"}
+	results := []int8{wsCheckOK, wsCheckBad}
+
+	// 回归保护：关闭时不得创建 cwd 下 notwork.json（连同锁文件）
+	const notworkPath = "notwork.json"
+	_, preErr := os.Stat(notworkPath)
+	preExists := preErr == nil
+	defer func() {
+		if !preExists {
+			_ = os.Remove(notworkPath)
+			_ = os.Remove(notworkPath + ".lock")
+		}
+	}()
+
+	logger := &testLogger{}
+	valid, invalid, unchecked := finalizeWSResults(ips, results, "", logger)
+	if valid != 1 || invalid != 1 || unchecked != 0 {
+		t.Fatalf("计数 = (%d, %d, %d), want (1, 1, 0)", valid, invalid, unchecked)
+	}
+
+	// 黑名单文件不应被创建
+	if _, err := os.Stat(notworkPath); !os.IsNotExist(err) {
+		t.Fatalf("黑名单关闭时不应创建 %s（stat err = %v）", notworkPath, err)
+	}
+
+	// 日志应提示黑名单未启用
+	if !logger.contains("黑名单未启用") || !logger.contains("2.2.2.2") {
+		t.Errorf("日志应提示黑名单未启用及未写入数量, got: %v", logger.msgs)
 	}
 }

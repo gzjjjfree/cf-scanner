@@ -2,7 +2,8 @@
 //
 // 黑名单条目会记录被标记失效的时间，超过 TTL 后自动失效；
 // 同时限制最大条数，超出时淘汰最旧条目。写入通过临时文件 + 原子重命名，
-// 并在进程内加互斥锁，避免并发写入互相覆盖或产生不完整的文件。
+// 并在进程内加互斥锁 + 跨进程文件锁（fileutil.WithFileLock），避免
+// 并发写入互相覆盖或产生不完整的文件。
 package notwork
 
 import (
@@ -16,6 +17,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/gzjjjfree/cf-scanner/internal/fileutil"
 )
 
 const (
@@ -24,9 +27,6 @@ const (
 
 	// MaxEntries 是黑名单最大条数；超过时淘汰最旧条目，防止文件无限增长。
 	MaxEntries = 1000
-
-	// DefaultPath 是默认黑名单文件路径（相对当前工作目录）。
-	DefaultPath = "notwork.json"
 )
 
 // Entry 黑名单中的一条记录。AddedAt 记录该 IP 被记录的时间。
@@ -86,10 +86,26 @@ func Load(path string, now time.Time) (map[string]time.Time, error) {
 // Add 将 IP 加入黑名单，清理过期/无时间戳条目，并限制条数上限。
 // 已存在且未过期的 IP 不会更新记录时间（避免持续失败导致条目永不过期）。
 // 返回新增条数、清理/淘汰条数和最终条数。
+//
+// 读-改-写受两层锁保护：进程内 mu（同进程并发）+ fileutil.WithFileLock
+// 的跨进程 flock（多实例同时写同一文件），防止 notwork.json 被并发写坏。
 func Add(path string, addrs []string, now time.Time) (added, pruned, total int, err error) {
 	mu.Lock()
 	defer mu.Unlock()
 
+	lockErr := fileutil.WithFileLock(path, func() error {
+		var innerErr error
+		added, pruned, total, innerErr = addEntries(path, addrs, now)
+		return innerErr
+	})
+	if lockErr != nil {
+		return 0, 0, 0, lockErr
+	}
+	return added, pruned, total, nil
+}
+
+// addEntries 是 Add 的读-改-写实现（调用方必须已持有进程内锁与文件锁）。
+func addEntries(path string, addrs []string, now time.Time) (added, pruned, total int, err error) {
 	entries, readErr := read(path)
 	if readErr != nil && !os.IsNotExist(readErr) {
 		// 文件损坏或不可读：不要覆盖，以免丢失现有黑名单。

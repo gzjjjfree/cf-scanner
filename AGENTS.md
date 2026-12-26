@@ -13,7 +13,7 @@ Go 1.25.5, module `github.com/gzjjjfree/cf-scanner`. CLI via cobra (the Wails GU
 
 ## Architecture
 - `main.go` → `cmd/root.go` (cobra) → `scanner/` (engine/pool/models/keyboard) → `utils/` (download/report/ip).
-- `scanner.Status`/`scanner.StatusMutex` are package-level globals (Esc stop flag written by the keyboard-listener goroutine, read/reset by cmd) — keep them locked. Scan config is NOT global: cmd binds cobra flags to a package-local `conf scanner.ScanConfig`, `Check()`s it at startup, and passes it by value into `runDownload`/`runWSCheck`/`runScan` and `scanner.RunScanPool`/`RunDeepTest`; there is no `ConfMutex`/`ConfSnapshot`/`UpdateConf`/`CancelScan` anymore.
+- Esc stop flag is coordinated by `scanner.Stopper` (scanner/stopper.go): the keyboard-listener goroutine calls `Stop()`, cmd calls `Take()` (read+reset atomically) at phase boundaries. Each scan/WS-check branch creates its own `NewStopper()` — there is no package-level `Status`/`StatusMutex` anymore. Scan config is NOT global: cmd binds cobra flags to a package-local `conf scanner.ScanConfig`, `Check()`s it at startup, and passes it by value into `runDownload`/`runWSCheck`/`runScan` and `scanner.RunScanPool`/`RunDeepTest`; there is no `ConfMutex`/`ConfSnapshot`/`UpdateConf`/`CancelScan` anymore.
 - `types.Logger` interface (`WriteLog`/`GetTheme`/`GetColorCodes`) is implemented per-frontend (production: `rootLogger` in cmd; utils has no production logger — tests use their own `testLogger`); shared domain types (`FinalResult`, `Logger`) live in `internal/types` so `utils` never imports `scanner`.
 - `cmd.Version` is injected at build time via `-X` ldflags; default `"dev-build"`.
 

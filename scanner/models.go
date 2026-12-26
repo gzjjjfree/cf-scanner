@@ -6,12 +6,11 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 )
 
 // 输出文件默认路径（相对当前工作目录）。
 // 单一来源：cmd 的 flag 默认值、Check() 的清洗回退、CheckWSConnections
-// 的内部回退均引用这里，避免多处硬编码漂移（对照 notwork.DefaultPath 的做法）。
+// 的内部回退均引用这里，避免多处硬编码漂移。
 const (
 	// DefaultOutPrefix 是扫描输出文件（CSV/JSON）的默认路径前缀。
 	DefaultOutPrefix = "result/result"
@@ -20,24 +19,12 @@ const (
 	DefaultJsonPath = "okresult.json"
 )
 
-// 定义全局变量
-//
 // 扫描配置（ScanConfig）不是全局变量：CLI 在启动阶段构建配置
 // （cobra flag 绑定 → Check() 钳制）后按值传入各执行函数，
 // 运行期只读，无需任何锁机制。
 //
-// Status/StatusMutex 保留：Esc 停止标志由键盘监听协程写入、cmd 读取，
-// 是真实并发访问，必须加锁。
-var (
-	Status      ScanStatus
-	StatusMutex sync.Mutex
-)
-
-// ScanStatus 是扫描运行期的停止状态。
-// WaitStop：用户按 Esc 后置位，cmd 在阶段边界读取并复位。
-type ScanStatus struct {
-	WaitStop bool
-}
+// Esc 停止标志也不再用包级全局变量：由调用方创建 Stopper（见 stopper.go），
+// 键盘监听协程 Stop() 置位、主流程 Take() 读取并复位，生命周期随扫描分支。
 
 // ScanConfig 由 cobra flag 绑定、Check() 钳制后按值传入各执行函数，
 // 运行期只读、从不序列化，因此不带任何 json tag（避免误导读者以为配置会被序列化）。
@@ -63,6 +50,7 @@ type ScanConfig struct {
 	WsConnect      string  // WS 路径
 	SpeedTimeout   int     // 深度测速阶段每个 IP 的超时时间（秒）
 	ScanTimeout    int     // 扫描阶段每个 IP 的超时时间（秒，TCP 拨号 + TLS 握手）
+	BlacklistPath  string  // 黑名单文件路径（--blacklist-path）：非空时启用黑名单（读取过滤 + 失败写入），空（默认）时功能关闭
 }
 
 // 检查扫描参数，防止不合理设置
@@ -100,6 +88,9 @@ func (conf *ScanConfig) Check() {
 	if conf.FilePath == "" {
 		conf.FilePath = "ip.txt" // 给予默认值
 	}
+
+	// 黑名单路径为用户输入：清洗首尾空白；空串表示黑名单功能关闭（默认语义）
+	conf.BlacklistPath = strings.TrimSpace(conf.BlacklistPath)
 
 	if !IsValidURL(conf.SniDomain) {
 		conf.SniDomain = "speed.cloudflare.com/__down?bytes=100000000" // 给予默认值

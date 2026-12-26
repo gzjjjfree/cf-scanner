@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -15,14 +16,21 @@ import (
 	"github.com/gzjjjfree/cf-scanner/internal/types"
 )
 
-// ScanIP 对指定 IP 进行探测
+// ScanIP 对指定 IP 进行探测。
+// 导出入口：每次调用解析一次 domain。批量场景（RunScanPool）应预解析
+// SNI 后调用 scanIPWithSNI，避免每个 IP 重复 url.Parse（P2 优化）。
 func ScanIP(ctx context.Context, ip string, domain string, timeout time.Duration, latency int64) types.FinalResult {
 	// 提取纯域名用于 SNI（不含端口；非法域名判为失败，避免 panic）
 	sni, err := extractHost(domain)
 	if err != nil {
 		return types.FinalResult{IP: ip, IsSuccess: false}
 	}
+	return scanIPWithSNI(ctx, ip, sni, timeout, latency)
+}
 
+// scanIPWithSNI 是 ScanIP 的内部实现：sni 为已预解析的纯域名（不含端口）。
+// 批量扫描时由调用方预解析一次，避免每 IP 重复 url.Parse。
+func scanIPWithSNI(ctx context.Context, ip string, sni string, timeout time.Duration, latency int64) types.FinalResult {
 	network := "tcp"
 	if strings.Contains(ip, ":") {
 		network = "tcp6"
@@ -96,6 +104,15 @@ const deepTestSampleBytes = 10 * 1024 * 1024 // 10MB
 // 超时未收到首字节则取消本次测速。
 const firstByteTimeout = 2 * time.Second
 
+// speedClientTimeoutBuffer 是 http.Client 整体超时相对测速采样超时的缓冲量：
+// 采样 ctx 在 timeout 处截止，Client 超时略晚于它，确保正常路径由采样 ctx
+// 先触发（错误语义更精确），Client 超时只兜底异常挂起。
+const speedClientTimeoutBuffer = 5 * time.Second
+
+// readBufferSize 是测速读取的缓冲区大小（64KB）：
+// 足够大以减少 Read 系统调用次数，又不至于浪费内存。
+const readBufferSize = 64 * 1024
+
 // speedDialTimeout 计算测速的 TCP 拨号超时：随测速总时长缩放（取一半），
 // 并限制最低 1s。固定 5s 会与 SpeedTimeout 配置冲突：配置较小时拨号会
 // 拖慢整体超时，配置较大时又过早放弃连接。
@@ -107,7 +124,38 @@ func speedDialTimeout(timeout time.Duration) time.Duration {
 	return dialTimeout
 }
 
-// TestSpeed 对指定 IP 进行下载测速
+// newSpeedTransport 创建测速用的 http.Transport：
+// TLS SNI 设为目标域名（证书按 SNI 匹配，不跳过校验，避免 MITM），
+// 拨号目标由请求 URL 的主机决定（调用方把 URL 主机设为测速 IP:443）。
+//
+// 同一批测速（RunDeepTest）可共享一个 Transport：连接池按 URL 主机
+// （即各测速 IP）分键，不会跨 IP 复用连接；相比每 IP 新建 Transport，
+// 省去重复的传输层构造开销（P1 优化）。transport 的生命周期由调用方
+// 管理（用完 CloseIdleConnections）。
+func newSpeedTransport(hostDomain string, dialTimeout time.Duration) *http.Transport {
+	return &http.Transport{
+		TLSClientConfig: &tls.Config{
+			// 统一校验策略：与 checkWSAvailability 一致，不跳过证书校验。
+			// 直连测速 IP 但 ServerName(SNI) 设为目标域名，证书按 SNI 匹配，
+			// 校验可正常通过；同时避免测速连接被 MITM。
+			ServerName: hostDomain,
+		},
+		// 核心逻辑：拨号目标即请求 URL 的主机（测速 IP:443，由 testSpeed 设置）
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			dialer := &net.Dialer{Timeout: dialTimeout}
+			return dialer.DialContext(ctx, network, addr)
+		},
+		ForceAttemptHTTP2: false, // 不强制启用 HTTP/2，测速保持 HTTP/1.1 行为
+		// 禁用自动解压：若服务器返回 gzip 等压缩内容，resp.Body.Read 读到的是
+		// 解压后的字节，速度会基于解压流量而非线路流量计算，导致高估真实带宽
+		DisableCompression: true,
+	}
+}
+
+// TestSpeed 对指定 IP 进行下载测速。
+// 导出入口：每次调用解析一次 domain 并自建 Transport。批量场景
+// （RunDeepTest）应预解析后调用 testSpeed 并共享 Transport
+// （P1/P2 优化）。
 func TestSpeed(parentCtx context.Context, ip string, domain string, timeout time.Duration, l types.Logger) (float64, error) {
 	// 修正 domain 参数，统一为 https URL（去掉端口）与纯主机名
 	u, hostDomain, err := parseHostURL(domain)
@@ -118,39 +166,28 @@ func TestSpeed(parentCtx context.Context, ip string, domain string, timeout time
 	// 拨号超时随测速总时长缩放（取一半），不能固定 5s：
 	// 配置较小时拨号会拖慢整体超时，配置较大时又过早放弃连接。
 	// 这里只约束 TCP 拨号，TLS 握手与首字节仍由请求 ctx 兜底。
-	dialTimeout := speedDialTimeout(timeout)
-
-	// 创建一个自定义的传输层
-	transport := &http.Transport{
-		TLSClientConfig: &tls.Config{
-			// 统一校验策略：与 checkWSAvailability 一致，不跳过证书校验。
-			// 直连测速 IP 但 ServerName(SNI) 设为目标域名，证书按 SNI 匹配，
-			// 校验可正常通过；同时避免测速连接被 MITM。
-			ServerName: hostDomain,
-		},
-		// 核心逻辑：强制将所有连接指向指定的测速 IP
-		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			dialer := &net.Dialer{Timeout: dialTimeout}
-			return dialer.DialContext(ctx, network, net.JoinHostPort(ip, "443"))
-		},
-		ForceAttemptHTTP2: false, // 不强制启用 HTTP/2，测速保持 HTTP/1.1 行为
-		// 禁用自动解压：若服务器返回 gzip 等压缩内容，resp.Body.Read 读到的是
-		// 解压后的字节，速度会基于解压流量而非线路流量计算，导致高估真实带宽
-		DisableCompression: true,
-	}
-
+	transport := newSpeedTransport(hostDomain, speedDialTimeout(timeout))
 	// 测速返回前关闭空闲连接，防止文件描述符泄漏
 	defer transport.CloseIdleConnections()
 
+	return testSpeed(parentCtx, ip, u, hostDomain, timeout, l, transport)
+}
+
+// testSpeed 是 TestSpeed 的内部实现：u/hostDomain 已由调用方预解析，
+// transport 可跨多次调用共享（连接池按 URL 主机分键，见 newSpeedTransport）。
+func testSpeed(parentCtx context.Context, ip string, u *url.URL, hostDomain string, timeout time.Duration, l types.Logger, transport *http.Transport) (float64, error) {
 	client := &http.Client{
 		Transport: transport,
-		Timeout:   timeout + 5*time.Second, // 测速超时稍长一点
+		Timeout:   timeout + speedClientTimeoutBuffer, // 测速超时稍长一点
 	}
 
-	// 构造下载请求
+	// 构造下载请求：URL 主机设为测速 IP:443（而非域名），使连接池按 IP
+	// 分键——共享 Transport 时不会把 A IP 的连接复用给 B IP 的请求。
+	// Host 头仍显式设为域名（与 SNI/证书一致）。
 	// 建议在服务器上放一个 100MB 的测试文件，如果没有，可以暂时请求主页
-	url := u.String()
-	req, err := http.NewRequest("GET", url, nil)
+	reqURL := *u
+	reqURL.Host = net.JoinHostPort(ip, "443")
+	req, err := http.NewRequest("GET", reqURL.String(), nil)
 	if err != nil {
 		return 0, fmt.Errorf("构造请求失败: %w", err)
 	}
@@ -215,7 +252,7 @@ func TestSpeed(parentCtx context.Context, ip string, domain string, timeout time
 	// 核心：在规定时间内读取数据
 	// 我们手动处理读取过程，计算读取了多少字节
 	var downloadedBytes int64
-	buffer := make([]byte, 64*1024) // 64KB 缓冲区
+	buffer := make([]byte, readBufferSize)
 	// 记录真正开始下载的时间（排除握手时间）
 	var downloadStart time.Time
 	firstByte := true

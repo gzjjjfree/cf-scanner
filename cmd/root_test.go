@@ -88,7 +88,7 @@ func TestRunScanExitsWithoutDeadlock(t *testing.T) {
 	}
 
 	orig := listenForStopKey
-	listenForStopKey = func(ctx context.Context, cancel context.CancelFunc, done chan struct{}, hint string) {
+	listenForStopKey = func(ctx context.Context, cancel context.CancelFunc, done chan struct{}, hint string, stopper *scanner.Stopper) {
 		events := make(chan struct{}) // 永不产生事件，模拟无键盘输入/无 Esc
 		stopped := make(chan struct{})
 		go func() {
@@ -137,9 +137,10 @@ func TestRunWSCheckInterruptedByEsc(t *testing.T) {
 	}
 
 	orig := listenForStopKey
-	listenForStopKey = func(ctx context.Context, cancel context.CancelFunc, done chan struct{}, hint string) {
+	listenForStopKey = func(ctx context.Context, cancel context.CancelFunc, done chan struct{}, hint string, stopper *scanner.Stopper) {
 		defer close(done)
 		// 模拟用户按 Esc：置停止标志并取消 ctx（与真实监听器行为一致）
+		stopper.Stop()
 		cancel()
 	}
 	defer func() { listenForStopKey = orig }()
@@ -202,7 +203,7 @@ func TestRunScanInterruptedByCtxSignal(t *testing.T) {
 	}
 
 	orig := listenForStopKey
-	listenForStopKey = func(ctx context.Context, cancel context.CancelFunc, done chan struct{}, hint string) {
+	listenForStopKey = func(ctx context.Context, cancel context.CancelFunc, done chan struct{}, hint string, stopper *scanner.Stopper) {
 		defer close(done)
 		<-ctx.Done()
 	}
@@ -275,6 +276,7 @@ func TestRootCmdFlagDefaults(t *testing.T) {
 		"push-json":        scanner.DefaultJsonPath,
 		"v5-tag":           "custom-build",
 		"ipv6-list-sha256": "",
+		"blacklist-path":   "",
 	}
 	for name, def := range want {
 		f := rootCmd.Flags().Lookup(name)

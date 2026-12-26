@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"net/http"
+	"net/url"
 	"os"
 	"sort"
 	"strings"
@@ -13,7 +15,6 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
-	"github.com/gzjjjfree/cf-scanner/internal/fileutil"
 	"github.com/gzjjjfree/cf-scanner/internal/notwork"
 	"github.com/gzjjjfree/cf-scanner/internal/types"
 )
@@ -38,9 +39,12 @@ const (
 )
 
 // wsCheckTimeout WS 可用性检测的总超时：覆盖 TCP 拨号 + TLS 握手 + WS 升级。
-// NetDial 的 3s 只覆盖 TCP 拨号，若对端在 TLS 握手/WS 升级阶段停滞，
-// 无超时的 Dial 会无限阻塞（卡死 RunDeepTest 的 worker 或串行的 CheckWSConnections）。
+// 拨号阶段另有 wsDialTimeout 单独约束；若对端在 TLS 握手/WS 升级阶段停滞，
+// 无总超时的握手会无限阻塞（卡死 RunDeepTest 的 worker 或串行的 CheckWSConnections）。
 const wsCheckTimeout = 10 * time.Second
+
+// wsDialTimeout WS 检测 TCP 拨号阶段的超时（仅约束拨号，握手/升级由 wsCheckTimeout 兜底）。
+const wsDialTimeout = 3 * time.Second
 
 // wsDialAddress 构造 WS 检测的 TCP 拨号地址：固定 443 端口。
 // 必须用 net.JoinHostPort 而非字符串拼接 ip+":443"：IPv6 字面量
@@ -62,10 +66,24 @@ func wsURL(hostName, wsPath string) string {
 	return "wss://" + hostName + wsPath
 }
 
-// 模拟检测逻辑。ctx 为调用方上下文（扫描/WS 检测的取消源）：
-// 拨号 ctx 派生自它，Ctrl+C/Esc 取消父 ctx 时进行中的拨号立即失败，
-// 而不是等满 wsCheckTimeout。
+// checkWSAvailability 检测单个 IP 的 WS 可用性（入口：解析 host 后委托）。
+// 批量场景（RunDeepTest）已预解析主机名时改用 checkWSAvailabilityWithHost，
+// 避免每 IP 重复 url.Parse（P2 优化）。
 func (c *ScanConfig) checkWSAvailability(ctx context.Context, ip string, host string, l types.Logger) bool {
+	// 提取不含端口的主机名用于 TLS SNI；连接固定 443，WS URL 也用该主机名
+	hostName, err := extractHost(host)
+	if err != nil {
+		l.WriteLog(fmt.Sprintf("解析 Host 失败: %v\n", err))
+		return false
+	}
+	return c.checkWSAvailabilityWithHost(ctx, ip, hostName, l)
+}
+
+// checkWSAvailabilityWithHost 是 checkWSAvailability 的内部实现：
+// hostName 为已预解析的不含端口主机名。ctx 为调用方上下文（扫描/WS 检测
+// 的取消源）：拨号 ctx 派生自它，Ctrl+C/Esc 取消父 ctx 时进行中的拨号
+// 立即失败，而不是等满 wsCheckTimeout。
+func (c *ScanConfig) checkWSAvailabilityWithHost(ctx context.Context, ip, hostName string, l types.Logger) bool {
 	// 防御性校验：WsConnect 会被直接拼接进 wss:// URL，
 	// 必须确保其为安全纯路径，防止注入 query/fragment/userinfo 改变请求语义或劫持目标主机
 	if c.WsConnect != "" && !IsValidWSPath(c.WsConnect) {
@@ -73,19 +91,16 @@ func (c *ScanConfig) checkWSAvailability(ctx context.Context, ip string, host st
 		return false
 	}
 
-	// 提取不含端口的主机名用于 TLS SNI；连接固定 443，WS URL 也用该主机名
-	hostName, err := extractHost(host)
-	if err != nil {
-		l.WriteLog(fmt.Sprintf("解析 Host 失败: %v\n", err))
-		return false
-	}
-
 	// 统一校验策略：直连测速 IP 但 SNI 设为目标域名，证书校验正常进行，
 	// 与 ScanIP/TestSpeed 保持一致（均不跳过证书校验，避免 MITM）。
+	// 必须用 NetDialContext 而非 NetDial：gorilla/websocket 只在设置了
+	// NetDialContext 时才把 ctx 传给拨号函数，NetDial 会丢弃 ctx，导致
+	// TCP 拨号阶段无法响应 Ctrl+C/Esc 取消（只能等满 wsDialTimeout）。
 	dialer := websocket.Dialer{
 		TLSClientConfig: &tls.Config{ServerName: hostName},
-		NetDial: func(network, addr string) (net.Conn, error) {
-			return net.DialTimeout(network, wsDialAddress(ip), 3*time.Second)
+		NetDialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			d := &net.Dialer{Timeout: wsDialTimeout}
+			return d.DialContext(ctx, network, wsDialAddress(ip))
 		},
 	}
 
@@ -148,25 +163,28 @@ func runSpeedWithWS(ctx context.Context, wsCheck func() bool, runSpeed func(cont
 }
 
 // runSpeedWithWSCheck 并发执行 WS 可用性检查与下载测速（见 runSpeedWithWS）。
-func (c *ScanConfig) runSpeedWithWSCheck(ctx context.Context, ip, domain string, speedTimeout time.Duration, l types.Logger) (speed float64, err error, wsBlocked bool) {
+// u/hostDomain 为调用方预解析的测速目标（P2 优化，避免每 IP 重复 url.Parse），
+// transport 为同批共享的测速传输层（P1 优化，连接池按 IP 分键不会串用），
+// 生命周期由调用方（RunDeepTest）管理。
+func (c *ScanConfig) runSpeedWithWSCheck(ctx context.Context, ip string, u *url.URL, hostDomain string, speedTimeout time.Duration, transport *http.Transport, l types.Logger) (speed float64, err error, wsBlocked bool) {
 	if c.WsConnect == "" {
 		// 未启用 WS 检查：走原有直接测速路径，避免额外协程/通道开销
-		speed, err := TestSpeed(ctx, ip, domain, speedTimeout, l)
+		speed, err := testSpeed(ctx, ip, u, hostDomain, speedTimeout, l, transport)
 		return speed, err, false
 	}
 	return runSpeedWithWS(ctx, func() bool {
-		return c.checkWSAvailability(ctx, ip, domain, l)
+		return c.checkWSAvailabilityWithHost(ctx, ip, hostDomain, l)
 	}, func(speedCtx context.Context) (float64, error) {
-		return TestSpeed(speedCtx, ip, domain, speedTimeout, l)
+		return testSpeed(speedCtx, ip, u, hostDomain, speedTimeout, l, transport)
 	})
 }
 
 // CheckWSConnections 检测已有结果文件中 WS 连接的可用性。
-// 可用 IP 结果从 okPath 派生（okPath + ".verified"）保存，
-// 跟随用户 -p 自定义路径，避免验证结果与输入文件错位。
-// ctx 是取消源（Ctrl+C/Esc）：取消后立即停止检测，已确认的部分
-// （可用 → .verified，不可用 → 黑名单）仍会保存，未检测的 IP
-// 被忽略——不得被误判为失效。返回包装 context.Canceled 的错误。
+// 检测结果仅输出日志：可用 IP 打印 [√]，不可用 IP 打印 [X] 并按
+// BlacklistPath 配置写入黑名单（为空时跳过写入并提示）；未检测的 IP
+// 被忽略——不得被误判为失效。ctx 是取消源（Ctrl+C/Esc）：取消后立即
+// 停止检测，已确认的部分照常汇总（不可用 → 黑名单），未检测的忽略。
+// 返回包装 context.Canceled 的错误。
 func (c *ScanConfig) CheckWSConnections(ctx context.Context, domain string, okPath string, resultPath string, l types.Logger) error {
 	// 入口校验：WsConnect 会被直接拼接进 wss:// URL，必须是安全纯路径。
 	// CLI 路径已由 Check() 清洗，但本方法是导出 API，可能被直接以非法
@@ -185,7 +203,6 @@ func (c *ScanConfig) CheckWSConnections(ctx context.Context, domain string, okPa
 	if resultPath == "" {
 		resultPath = DefaultOutPrefix + ".json"
 	}
-	verifiedPath := okPath + ".verified"
 
 	// 2. 读取并合并地址
 	ipSet := make(map[string]struct{}) // 用于去重
@@ -216,9 +233,10 @@ func (c *ScanConfig) CheckWSConnections(ctx context.Context, domain string, okPa
 			// 结果文件可能被手工编辑或来自旧版本输出，条目未必是纯 IP：
 			// 带端口的地址（如 "1.2.3.4:8080"）经 wsDialAddress 的
 			// JoinHostPort 会拼出 "[1.2.3.4:8080]:443" 这类非法拨号地址，
+			// CIDR（如 "1.2.3.0/24"）同样不是可拨号地址，
 			// 必须在入口拒绝，而不是留给拨号阶段报晦涩错误。
 			if net.ParseIP(addr) == nil {
-				l.WriteLog(fmt.Sprintf("跳过非法地址条目 %q（仅支持纯 IP/CIDR，不允许带端口）\n", addr))
+				l.WriteLog(fmt.Sprintf("跳过非法地址条目 %q（仅支持纯 IP 地址，不允许带端口或 CIDR）\n", addr))
 				continue
 			}
 			ipSet[addr] = struct{}{}
@@ -287,13 +305,14 @@ func (c *ScanConfig) CheckWSConnections(ctx context.Context, domain string, okPa
 	}()
 	wg.Wait()
 
-	// 汇总并落盘：可用 → .verified，不可用 → 黑名单，未检测 → 忽略。
-	// 中断路径同样调用：已确认的部分保留，未检测的部分不计入任何结果。
-	valid, invalid, unchecked := finalizeWSResults(ips, results, verifiedPath, l)
+	// 汇总：可用/不可用仅输出日志，不可用按 BlacklistPath 配置写入黑名单
+	// （为空时跳过写入并提示），未检测 → 忽略。
+	// 中断路径同样调用：已确认的部分照常汇总，未检测的部分不计入任何结果。
+	valid, invalid, unchecked := finalizeWSResults(ips, results, c.BlacklistPath, l)
 
 	// ctx 已取消（Ctrl+C/Esc）：返回中断错误，调用方据此提示用户。
 	if err := ctx.Err(); err != nil {
-		l.WriteLog(fmt.Sprintf("WS 检测被中断：已保存 %d 个可用 IP、%d 个不可用 IP，忽略 %d 个未检测 IP\n",
+		l.WriteLog(fmt.Sprintf("WS 检测被中断：可用 %d 个、不可用 %d 个、未检测 %d 个（已忽略）\n",
 			valid, invalid, unchecked))
 		return fmt.Errorf("WS 检测被取消: %w", err)
 	}
@@ -301,17 +320,17 @@ func (c *ScanConfig) CheckWSConnections(ctx context.Context, domain string, okPa
 	return nil
 }
 
-// finalizeWSResults 汇总三态检测结果并落盘：
-// wsCheckOK → 写入 verifiedPath；wsCheckBad → 写入黑名单（SaveNotWork）；
+// finalizeWSResults 汇总三态检测结果：
+// wsCheckOK → 仅输出日志；wsCheckBad → 写入黑名单（SaveNotWork，
+// blacklistPath 为空时跳过写入并提示，黑名单功能关闭的默认语义）；
 // wsCheckPending（未检测）→ 忽略，绝不写入任何文件。
-// 返回已保存的可用/不可用数量与忽略的未检测数量。
-func finalizeWSResults(ips []string, results []int8, verifiedPath string, l types.Logger) (valid, invalid, unchecked int) {
-	var validIPs, invalidIPs []types.IPAddr
+// 返回可用/不可用数量与忽略的未检测数量。
+func finalizeWSResults(ips []string, results []int8, blacklistPath string, l types.Logger) (valid, invalid, unchecked int) {
+	var invalidIPs []types.IPAddr
 	for i, ip := range ips {
 		switch results[i] {
 		case wsCheckOK:
 			l.WriteLog(fmt.Sprintf("[√] IP %s 可用\n", ip))
-			validIPs = append(validIPs, types.IPAddr{Address: ip})
 			valid++
 		case wsCheckBad:
 			l.WriteLog(fmt.Sprintf("[X] IP %s 不可用 (403 或连接失败)\n", ip))
@@ -323,30 +342,19 @@ func finalizeWSResults(ips []string, results []int8, verifiedPath string, l type
 		}
 	}
 
-	// (可选) 将可用结果保存到新文件，防止下次重复检测。
-	// 原子写入（临时文件 + rename）：与 utils 的落盘模式一致，
-	// 写入中途崩溃不会留下截断的 .verified 文件。
-	if len(validIPs) > 0 {
-		outputData, err := json.MarshalIndent(validIPs, "", "    ")
-		if err != nil {
-			l.WriteLog(fmt.Sprintf("序列化可用 IP 失败: %v\n", err))
-		} else {
-			if err := fileutil.WriteFileAtomic(verifiedPath, outputData); err != nil {
-				l.WriteLog(fmt.Sprintf("保存可用 IP 失败: %v\n", err))
-			} else {
-				l.WriteLog(fmt.Sprintf("已将 %d 个可用 IP 保存至 %s\n", len(validIPs), verifiedPath))
-			}
-		}
+	if blacklistPath != "" {
+		SaveNotWork(blacklistPath, invalidIPs, l)
+	} else if len(invalidIPs) > 0 {
+		l.WriteLog(fmt.Sprintf("黑名单未启用（未指定 --blacklist-path），%d 个不可用 IP 未写入黑名单\n", len(invalidIPs)))
 	}
-
-	SaveNotWork(invalidIPs, l)
 	return valid, invalid, unchecked
 }
 
-// SaveNotWork 把检测失败的地址写入黑名单文件（notwork.json）。
+// SaveNotWork 把检测失败的地址写入黑名单文件 path（--blacklist-path 指定）。
+// path 为空时不写入（黑名单功能关闭的默认语义）。
 // 包级函数：不依赖 ScanConfig 的任何字段。
-func SaveNotWork(invalidIPs []types.IPAddr, l types.Logger) {
-	if len(invalidIPs) == 0 {
+func SaveNotWork(path string, invalidIPs []types.IPAddr, l types.Logger) {
+	if path == "" || len(invalidIPs) == 0 {
 		return
 	}
 
@@ -360,7 +368,7 @@ func SaveNotWork(invalidIPs []types.IPAddr, l types.Logger) {
 		return
 	}
 
-	added, pruned, total, err := notwork.Add(notwork.DefaultPath, addrs, time.Now())
+	added, pruned, total, err := notwork.Add(path, addrs, time.Now())
 	if err != nil {
 		l.WriteLog(fmt.Sprintf("保存黑名单失败: %v\n", err))
 		return
@@ -369,5 +377,5 @@ func SaveNotWork(invalidIPs []types.IPAddr, l types.Logger) {
 		return
 	}
 	l.WriteLog(fmt.Sprintf("已更新 %s: 新增 %d 个失效 IP，清理/淘汰 %d 条（当前 %d 条）\n",
-		notwork.DefaultPath, added, pruned, total))
+		path, added, pruned, total))
 }

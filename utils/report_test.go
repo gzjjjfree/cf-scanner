@@ -95,8 +95,10 @@ func TestAppendToJSONFileLeavesNoTempFiles(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// 允许目标文件与跨进程锁文件（okresult.json.lock，有意保留，见
+	// fileutil.WithFileLock 注释）；其余临时文件（*.tmp* 等）不允许残留。
 	for _, entry := range entries {
-		if entry.Name() != "okresult.json" {
+		if entry.Name() != "okresult.json" && entry.Name() != "okresult.json.lock" {
 			t.Errorf("留下临时文件: %s", entry.Name())
 		}
 	}

@@ -10,10 +10,12 @@ import (
 // ListenForStopKey 监听键盘输入，支持 Esc 优雅取消和上下文 cancellation。
 // hint 是打印给用户的操作提示语（按分支定制语义：扫描分支说明"保存速度
 // 正常的节点结果"，WS 检测分支说明"中断检测"），空串时不打印提示。
+// stopper 是本次扫描/检测的停止信号协调器：按 Esc 时 Stop() 置位，
+// 由调用方在阶段边界 Take() 读取（见 stopper.go）。
 //
 // 通过 context cancellation 协调退出流程，确保 keyboard.Close() 始终执行，
 // 避免 Linux 终端保持原始模式（非回显状态）。
-func ListenForStopKey(ctx context.Context, cancel context.CancelFunc, done chan struct{}, hint string) {
+func ListenForStopKey(ctx context.Context, cancel context.CancelFunc, done chan struct{}, hint string, stopper *Stopper) {
 	// 边界情况：信号（SIGINT/SIGTERM/SIGHUP）可能在键盘初始化之前到达，
 	// 此时 ctx 已被取消。若仍调用 GetKeys 会不必要地启用原始模式，
 	// 产生一个短暂的"打字不回显"窗口。提前检查 ctx 状态，跳过初始化。
@@ -63,9 +65,7 @@ func ListenForStopKey(ctx context.Context, cancel context.CancelFunc, done chan 
 				// 但 Rune 非零（按下的 Alt 组合字符，见库的 parse_escape_sequence），
 				// 必须区分——否则扫描中按 Alt+任意键会误触发停止。
 				if ev.Key == keyboard.KeyEsc && ev.Rune == 0 {
-					StatusMutex.Lock()
-					Status.WaitStop = true
-					StatusMutex.Unlock()
+					stopper.Stop()
 					cancel()
 					return
 				}
