@@ -1,12 +1,93 @@
-cf-scanner.exe
-cf-scanner
-scanner.exe
+# ============================================================
+# cf-scanner .gitignore
+# ============================================================
+
+# ---------- 构建产物：Go 二进制 ----------
+/cf-scanner
+/cf-scanner.exe
+/scanner.exe
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+# go test / 覆盖率产物
+*.test
+*.out
+
+# ---------- 构建产物：Wails / 前端 ----------
+# Wails 构建输出目录
+wails/build/bin/
+# CI 发布构建输出目录 (release-all.yml)
+release/
+# 注意: 以下 dist 目录被 go:embed 引用, 必须保留在仓库中, 切勿忽略:
+#   wails/frontend/dist、_lorca/frontend/dist、_webUI/web_frontend/dist
+# 其余位置新产生的 dist/out 产物默认忽略
+dist/
+!wails/frontend/dist/
+!_lorca/frontend/dist/
+!_webUI/web_frontend/dist/
+out/
+
+# ---------- 依赖目录 ----------
+node_modules/
+vendor/
+
+# ---------- 运行时输出（扫描结果） ----------
+ip.txt
 result.json
 result.csv
 okresult*
 notwork.json
-ip.txt
+ws_verified_results.json
 *.log
+logs/
 
-*.exe
-node_modules
+# ---------- 环境变量与敏感凭证 ----------
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+id_rsa
+id_ed25519
+.netrc
+.npmrc
+
+# ---------- IDE / 编辑器 / AI 工具 ----------
+.idea/
+.vscode/
+.roo/
+.kilo/worktrees/
+.kilo/agent-manager.json
+*.swp
+*.swo
+*~
+
+# ---------- 操作系统文件 ----------
+.DS_Store
+.DS_Store?
+._*
+.Spotlight-V100
+.Trashes
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+$RECYCLE.BIN/
+
+# ---------- 临时 / 备份文件 ----------
+tmp/
+temp/
+*.tmp
+*.bak
+*.old
+
+# ---------- 本项目历史遗留大文件（未被任何代码引用） ----------
+# 字体文件: 全仓库无引用; _fyne 主题字体来自 bundled.go 内嵌资源
+SIMHEI.TTF
+_fyne/SIMHEI.TTF
+# fyne bundle 自动生成 (约 51MB, DO NOT EDIT);
+# 如需重建 _fyne, 请运行 `fyne bundle` 重新生成, 勿提交
+_fyne/bundled.go
