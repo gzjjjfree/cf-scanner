@@ -1,0 +1,186 @@
+// Package notwork 管理 notwork.json 黑名单。
+//
+// 黑名单条目会记录被标记失效的时间，超过 TTL 后自动失效；
+// 同时限制最大条数，超出时淘汰最旧条目。写入通过临时文件 + 原子重命名，
+// 并在进程内加互斥锁，避免并发写入互相覆盖或产生不完整的文件。
+package notwork
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+)
+
+const (
+	// DefaultTTL 是黑名单条目的默认有效期（24 小时）。
+	DefaultTTL = 24 * time.Hour
+
+	// MaxEntries 是黑名单最大条数；超过时淘汰最旧条目，防止文件无限增长。
+	MaxEntries = 1000
+
+	// DefaultPath 是默认黑名单文件路径（相对当前工作目录）。
+	DefaultPath = "notwork.json"
+)
+
+// Entry 黑名单中的一条记录。AddedAt 记录该 IP 被记录的时间。
+// 旧版本写入的条目不含 AddedAt，加载时会被视为已过期并清理。
+type Entry struct {
+	Address string    `json:"address"`
+	AddedAt time.Time `json:"added_at"`
+}
+
+// mu 保证同一进程内读-改-写不会并发交错。
+// 实际文件写入使用临时文件 + 原子 rename，确保读者总是看到完整的旧内容或新内容。
+var mu sync.Mutex
+
+// Load 读取黑名单，仅返回尚未过期的 IP 及其记录时间。
+// 文件不存在时返回空 map；文件损坏时返回错误。
+func Load(path string, now time.Time) (map[string]time.Time, error) {
+	entries, err := read(path)
+	if err != nil {
+		return nil, err
+	}
+
+	valid := make(map[string]time.Time, len(entries))
+	for _, entry := range entries {
+		if entry.Address == "" || entry.AddedAt.IsZero() {
+			// 无时间戳的旧条目无法判断是否已过期，按过期处理。
+			continue
+		}
+		if now.Sub(entry.AddedAt) >= DefaultTTL {
+			continue
+		}
+		valid[entry.Address] = entry.AddedAt
+	}
+	return valid, nil
+}
+
+// Add 将 IP 加入黑名单，清理过期/无时间戳条目，并限制条数上限。
+// 已存在且未过期的 IP 不会更新记录时间（避免持续失败导致条目永不过期）。
+// 返回新增条数、清理/淘汰条数和最终条数。
+func Add(path string, addrs []string, now time.Time) (added, pruned, total int, err error) {
+	mu.Lock()
+	defer mu.Unlock()
+
+	entries, readErr := read(path)
+	if readErr != nil && !os.IsNotExist(readErr) {
+		// 文件损坏或不可读：不要覆盖，以免丢失现有黑名单。
+		return 0, 0, 0, fmt.Errorf("黑名单 %s 无法安全写入（%v），已跳过本次写入", path, readErr)
+	}
+	if entries == nil {
+		entries = []Entry{}
+	}
+
+	valid := make(map[string]time.Time, len(entries))
+	for _, entry := range entries {
+		if entry.Address == "" || entry.AddedAt.IsZero() {
+			pruned++
+			continue
+		}
+		if now.Sub(entry.AddedAt) >= DefaultTTL {
+			pruned++
+			continue
+		}
+		valid[entry.Address] = entry.AddedAt
+	}
+
+	for _, raw := range addrs {
+		addr := strings.TrimSpace(raw)
+		if addr == "" {
+			continue
+		}
+		if _, exists := valid[addr]; exists {
+			continue
+		}
+		valid[addr] = now
+		added++
+	}
+
+	// 按 AddedAt 降序排序，最新条目在前；超出上限的从尾部删除（即淘汰最旧）。
+	all := make([]Entry, 0, len(valid))
+	for addr, addedAt := range valid {
+		all = append(all, Entry{Address: addr, AddedAt: addedAt})
+	}
+	sort.Slice(all, func(i, j int) bool {
+		if all[i].AddedAt.Equal(all[j].AddedAt) {
+			return all[i].Address < all[j].Address
+		}
+		return all[i].AddedAt.After(all[j].AddedAt)
+	})
+	if len(all) > MaxEntries {
+		pruned += len(all) - MaxEntries
+		all = all[:MaxEntries]
+	}
+
+	if added == 0 && pruned == 0 {
+		return 0, 0, len(valid), nil
+	}
+
+	if err := write(path, all); err != nil {
+		return 0, 0, 0, err
+	}
+	return added, pruned, len(all), nil
+}
+
+func read(path string) ([]Entry, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	if len(bytes.TrimSpace(data)) == 0 {
+		return []Entry{}, nil
+	}
+
+	var entries []Entry
+	if err := json.Unmarshal(data, &entries); err != nil {
+		return nil, fmt.Errorf("解析 %s 失败: %w", path, err)
+	}
+	return entries, nil
+}
+
+func write(path string, entries []Entry) error {
+	data, err := json.MarshalIndent(entries, "", "    ")
+	if err != nil {
+		return err
+	}
+	data = append(data, '\n')
+
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, ".notwork-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	removeTemp := true
+	defer func() {
+		if removeTemp {
+			_ = os.Remove(tmpName)
+		}
+	}()
+
+	if _, err := tmp.Write(data); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Chmod(tmpName, 0644); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		return err
+	}
+	removeTemp = false
+	return nil
+}

@@ -6,9 +6,12 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"sort"
+	"strings"
 	"sync"
 	"time"
 
+	"github.com/gzjjjfree/cf-scanner/internal/notwork"
 	"github.com/schollz/progressbar/v3"
 )
 
@@ -50,21 +53,23 @@ type WSMessage struct {
 }
 
 type ScanConfig struct {
-	NThreads   int     `json:"nthreads"`    // 并发协程数
-	MinLatency int64   `json:"min_latency"` // 最小延迟
-	FinalCount int     `json:"final_count"` // 最终结果保留的数
-	MinSpeed   float64 `json:"min_speed"`   // 最小下载速度
-	TestNum    int     `json:"test_num"`    // 每段 IP 抽样数
-	FilePath   string  `json:"file_path"`   // IP 来源文件路径
-	SniDomain  string  `json:"sni_domain"`  // 测试的地址
-	OutPrefix  string  `json:"out_prefix"`  // 输出文件的前缀
-	JsonPath   string  `json:"json_path"`   // 追加文件的路径
-	AppendMode bool    `json:"append_mode"` // 是否启用追加
-	ShowVer    bool    `json:"show_ver"`    // 是否显示版本
-	ShowWeb    bool    `json:"show_web"`    // 是否启用 web GUI
-	ShouldRun  bool    `json:"should_run"`  // 运行扫描
-	DownloadV5 bool    // 是否下载 v5-result
-	Wsconnet   string  `json:"wsconnet"` // WS 路径
+	NThreads     int     `json:"nthreads"`    // 并发协程数
+	MinLatency   int64   `json:"min_latency"` // 最小延迟
+	FinalCount   int     `json:"final_count"` // 最终结果保留的数
+	MinSpeed     float64 `json:"min_speed"`   // 最小下载速度
+	TestNum      int     `json:"test_num"`    // 每段 IP 抽样数
+	FilePath     string  `json:"file_path"`   // IP 来源文件路径
+	SniDomain    string  `json:"sni_domain"`  // 测试的地址
+	OutPrefix    string  `json:"out_prefix"`  // 输出文件的前缀
+	JsonPath     string  `json:"json_path"`   // 追加文件的路径
+	AppendMode   bool    `json:"append_mode"` // 是否启用追加
+	ShowVer      bool    `json:"show_ver"`    // 是否显示版本
+	ShowWeb      bool    `json:"show_web"`    // 是否启用 web GUI
+	ShouldRun    bool    `json:"should_run"`  // 运行扫描
+	DownloadV5   bool    // 是否下载 v5-result
+	Wsconnet     string  `json:"wsconnet"`      // WS 路径
+	SpeedTimeout int     `json:"speed_timeout"` // 深度测速阶段每个 IP 的超时时间（秒）
+	ScanTimeout  int     `json:"scan_timeout"`  // 扫描阶段每个 IP 的超时时间（秒，TCP 拨号 + TLS 握手）
 }
 
 // 检查扫描参数，防止不合理设置
@@ -83,6 +88,14 @@ func (conf *ScanConfig) Check() {
 
 	if conf.MinSpeed <= 0.1 || conf.MinSpeed > 30 {
 		conf.MinSpeed = 5 // 给予默认值
+	}
+
+	if conf.SpeedTimeout <= 0 || conf.SpeedTimeout > 60 {
+		conf.SpeedTimeout = 5 // 给予默认值（秒）
+	}
+
+	if conf.ScanTimeout <= 0 || conf.ScanTimeout > 60 {
+		conf.ScanTimeout = 2 // 给予默认值（秒）
 	}
 
 	if conf.TestNum <= 1 || conf.TestNum > 5000 {
@@ -164,10 +177,16 @@ func (c *ScanConfig) CheckWSConnections(domain string, okPath string, resultPath
 
 	fmt.Printf("共加载 %d 个唯一 IP，开始检测域名 [%s] 的 WS 可用性...\n", len(ipSet), domain)
 
-	// 3. 执行检测
+	// 3. 执行检测（map 遍历顺序随机，先排序保证输出与黑名单写入顺序稳定）
+	ips := make([]string, 0, len(ipSet))
+	for ip := range ipSet {
+		ips = append(ips, ip)
+	}
+	sort.Strings(ips)
+
 	var invalidIPs []IPAddr
 	var validIPs []IPAddr
-	for ip := range ipSet {
+	for _, ip := range ips {
 		if c.checkWSAvailability(ip, domain) {
 			fmt.Printf("[√] IP %s 可用\n", ip)
 			validIPs = append(validIPs, IPAddr{Address: ip})
@@ -197,47 +216,28 @@ func (c *ScanConfig) CheckWSConnections(domain string, okPath string, resultPath
 }
 
 func (c *ScanConfig) SaveNotWork(invalidIPs []IPAddr) {
-	// 4. 将检测失败（不可用）的 IP 追加到 notwork.json
-	if len(invalidIPs) > 0 {
-		blacklistPath := "notwork.json"
-		var currentBlacklist []IPAddr
+	if len(invalidIPs) == 0 {
+		return
+	}
 
-		// 1. 尝试读取现有的黑名单
-		if data, err := os.ReadFile(blacklistPath); err == nil {
-			if err := json.Unmarshal(data, &currentBlacklist); err != nil {
-				fmt.Printf("解析黑名单 %s 失败: %v\n", blacklistPath, err)
-				currentBlacklist = nil
-			}
-		}
-
-		// 2. 合并新失效的 IP 并去重
-		fullMap := make(map[string]struct{})
-		for _, item := range currentBlacklist {
-			fullMap[item.Address] = struct{}{}
-		}
-		for _, item := range invalidIPs {
-			fullMap[item.Address] = struct{}{}
-		}
-
-		// 3. 转回切片结构
-		var updatedBlacklist []IPAddr
-		for ip := range fullMap {
-			updatedBlacklist = append(updatedBlacklist, IPAddr{Address: ip})
-		}
-
-		// 4. 重新写回文件
-		outputData, err := json.MarshalIndent(updatedBlacklist, "", "    ")
-		if err != nil {
-			fmt.Printf("序列化黑名单失败: %v\n", err)
-			return
-		}
-		err = os.WriteFile(blacklistPath, outputData, 0644)
-
-		if err == nil {
-			fmt.Printf("已将 %d 个失效 IP 追加至 %s (总计 %d 个黑名单)\n",
-				len(invalidIPs), blacklistPath, len(updatedBlacklist))
-		} else {
-			fmt.Printf("保存黑名单失败: %v\n", err)
+	addrs := make([]string, 0, len(invalidIPs))
+	for _, item := range invalidIPs {
+		if addr := strings.TrimSpace(item.Address); addr != "" {
+			addrs = append(addrs, addr)
 		}
 	}
+	if len(addrs) == 0 {
+		return
+	}
+
+	added, pruned, total, err := notwork.Add(notwork.DefaultPath, addrs, time.Now())
+	if err != nil {
+		fmt.Printf("保存黑名单失败: %v\n", err)
+		return
+	}
+	if added == 0 && pruned == 0 {
+		return
+	}
+	fmt.Printf("已更新 %s: 新增 %d 个失效 IP，清理/淘汰 %d 条（当前 %d 条）\n",
+		notwork.DefaultPath, added, pruned, total)
 }

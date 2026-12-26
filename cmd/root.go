@@ -4,8 +4,10 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"os/signal"
 	"path"
 	"path/filepath"
+	"syscall"
 
 	"github.com/gzjjjfree/cf-scanner/scanner"
 	"github.com/gzjjjfree/cf-scanner/utils"
@@ -25,6 +27,17 @@ var rootCmd = &cobra.Command{
 输出的 json 文件格式是 v2ray 改版 v5-result 读取 IP 池的格式`,
 	Run: func(cmd *cobra.Command, args []string) {
 		scanner.Conf.Check()
+
+		// Set up SIGINT handler for graceful shutdown.
+		// When user presses Ctrl+C, the context will be cancelled instead of killing the process immediately.
+		// This allows keyboard.Close() to execute and restore the terminal to normal mode.
+		sigChan := make(chan os.Signal, 1)
+		signal.Notify(sigChan, syscall.SIGINT)
+		go func() {
+			<-sigChan
+			// Ctrl+C pressed, cancel the scan gracefully
+			scanner.CancelScan()
+		}()
 
 		// 是否显示 Web GUI
 		//if scanner.Conf.ShowWeb && runtime.GOOS != "linux" {
@@ -55,13 +68,14 @@ var rootCmd = &cobra.Command{
 		// 启动一个后台协程专门盯着键盘
 		go scanner.ListenForStopKey(ctx, scanner.CancelScan, keyDone)
 
-		// 【关键修复】：利用 defer 确保只要 Run 函数返回，就自动触发取消信号
+		// 统一的清理出口：无论从哪个分支返回（正常结束、Ctrl+C、Esc、提前 return），
+		// 都由这里取消扫描上下文并等待键盘监听协程退出（keyboard.Close() 已执行完毕），
+		// 避免终端残留原始模式。函数体内各处无需再显式调用 CancelScan。
 		defer func() {
 			if scanner.CancelScan != nil {
 				scanner.CancelScan() // 通知后台协程退出
 			}
-			// 可选：如果 ListenForStopKey 在退出前需要恢复终端状态，可以在这里等它执行完
-			<-keyDone
+			<-keyDone // 阻塞等待，直到 keyboard.Close() 执行完毕
 		}()
 
 		// 优先处理版本号逻辑
@@ -116,7 +130,7 @@ var rootCmd = &cobra.Command{
 		// 打印启动参数预览（可选）
 		fmt.Printf("🎯 开始扫描任务...\n")
 		fmt.Printf("   [文件]: %s  [并发]: %d  [抽样]: %d/段  [目标]: %s\n", scanner.Conf.FilePath, scanner.Conf.NThreads, scanner.Conf.TestNum, scanner.Conf.SniDomain)
-		fmt.Printf("   [过滤]: 延迟 <%dms, 最低下载速度 >%v, 保留的数量 %v \n\n", scanner.Conf.MinLatency, scanner.Conf.MinSpeed, scanner.Conf.FinalCount)
+		fmt.Printf("   [过滤]: 延迟 <%dms, 最低下载速度 >%v, 保留的数量 %v, 扫描超时 %ds, 测速超时 %ds \n\n", scanner.Conf.MinLatency, scanner.Conf.MinSpeed, scanner.Conf.FinalCount, scanner.Conf.ScanTimeout, scanner.Conf.SpeedTimeout)
 
 		scanner.StatusMutex.Lock()
 		scanner.Status.WaitStop = false
@@ -170,7 +184,9 @@ var rootCmd = &cobra.Command{
 		// 假设结果已经存储在 finalSorted 切片中
 		if len(finalSorted) > 0 {
 			// 只有当搜到的 IP 数量大于 0 时，才覆盖旧的 result.json
-			utils.SaveToCSV(scanner.Conf.OutPrefix+".csv", finalSorted)
+			if err := utils.SaveToCSV(scanner.Conf.OutPrefix+".csv", finalSorted); err != nil {
+				fmt.Printf("保存 CSV 失败: %v\n", err)
+			}
 			utils.SaveToJSON(scanner.Conf.OutPrefix+".json", finalSorted)
 			if scanner.Conf.AppendMode {
 				err := utils.AppendToJSONFile(scanner.Conf.JsonPath, finalSorted)
@@ -182,15 +198,14 @@ var rootCmd = &cobra.Command{
 			}
 			fmt.Printf("\n结果已保存至 %s.csv 和 %s.json\n", scanner.Conf.OutPrefix, scanner.Conf.OutPrefix)
 		} else {
-			fmt.Println("\n本次未搜到优质 IP，保留旧的配置文件。\n")
+			fmt.Println("\n本次未搜到优质 IP，保留旧的配置文件。")
 		}
 
 		fmt.Println("\n✅ 最终优选建议:")
 		if len(finalSorted) > 0 {
 			fmt.Printf("最佳 IP: [%s] | 预估带宽: %.2f MB/s\n", finalSorted[0].IP, finalSorted[0].DownloadMBs)
 		}
-		scanner.CancelScan()
-		<-keyDone // 阻塞等待，直到 keyboard.Close() 执行完毕
+		// 清理（CancelScan + 等待 keyDone）由函数开头的 defer 统一处理，此处无需显式调用
 	},
 }
 
@@ -214,6 +229,8 @@ func init() {
 	// 2. 过滤阈值设置
 	rootCmd.Flags().Int64VarP(&scanner.Conf.MinLatency, "latency", "l", 200, "最大允许延时 (ms)")
 	rootCmd.Flags().Float64VarP(&scanner.Conf.MinSpeed, "speed", "s", 5.0, "最低下载速度 (MB/s)")
+	rootCmd.Flags().IntVarP(&scanner.Conf.SpeedTimeout, "speed-timeout", "T", 5, "深度测速阶段每个 IP 的超时时间 (秒)")
+	rootCmd.Flags().IntVarP(&scanner.Conf.ScanTimeout, "scan-timeout", "S", 2, "扫描阶段每个 IP 的超时时间 (秒，TCP 拨号 + TLS 握手)")
 	rootCmd.Flags().IntVarP(&scanner.Conf.FinalCount, "out-num", "k", 10, "最终结果保留的数量")
 
 	// 3. 输出与文件处理

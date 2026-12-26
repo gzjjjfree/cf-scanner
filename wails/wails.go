@@ -75,8 +75,11 @@ func (a *SimpleApp) StartScan(cmd WSMessage) {
 				Data: "❌ 错误：无效的参数格式\n",
 			}
 			runtime.EventsEmit(a.ctx, "scan_log", content)
+			scanner.StatusMutex.Lock()
 			scanner.Status.IsRunning = false
-			broadcastStatus(a.ctx, "is_scanning", scanner.Status.IsRunning)
+			scanner.StatusMutex.Unlock()
+			broadcastStatus(a.ctx, "is_scanning", false)
+			return
 		}
 
 		scanner.StatusMutex.Lock()

@@ -75,6 +75,13 @@ func startScanWorkflow(appCtx context.Context, params map[string]string) {
 		}
 	}
 
+	// 转换 ScanTimeout (string -> int)
+	if val, ok := params["scan_timeout"]; ok {
+		if i, err := strconv.Atoi(val); err == nil && i > 0 && i <= 60 {
+			scanner.Conf.ScanTimeout = i
+		}
+	}
+
 	if val, ok := params["sni_domain"]; ok {
 		scanner.Conf.SniDomain = val
 	}
@@ -131,7 +138,9 @@ func runScannerLogic(appCtx context.Context, conf scanner.ScanConfig) {
 
 	// 结果已经存储在 finalSorted 切片中
 	if len(finalSorted) > 0 {
-		utils.SaveToCSV(conf.OutPrefix+".csv", finalSorted)
+		if err := utils.SaveToCSV(conf.OutPrefix+".csv", finalSorted); err != nil {
+			BridgeLogger.WriteLog(fmt.Sprintf("保存 CSV 失败: %v\n", err))
+		}
 		utils.SaveToJSON(conf.OutPrefix+".json", finalSorted)
 
 		err := utils.AppendToJSONFile(conf.JsonPath, finalSorted)
@@ -146,7 +155,7 @@ func runScannerLogic(appCtx context.Context, conf scanner.ScanConfig) {
 		BridgeLogger.WriteLog("\n本次未搜到优质 IP，保留旧的配置文件。")
 	}
 
-	BridgeLogger.WriteLog("\n✅ 优选后的 IP:\nn")
+	BridgeLogger.WriteLog("\n✅ 优选后的 IP:\n")
 	for i := 0; i < len(finalSorted); i++ {
 		BridgeLogger.WriteLog(fmt.Sprintf("排名 %d: [%s], 延迟: %v  速度: %.2f MB/s\n", i+1, finalSorted[i].IP, finalSorted[i].Latency, finalSorted[i].DownloadMBs))
 	}

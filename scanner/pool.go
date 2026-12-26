@@ -3,12 +3,12 @@ package scanner
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"net"
-	"net/url"
 	"sort"
-	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -35,6 +35,12 @@ func RunScanPool(ctx context.Context, ipGroups [][]string, workerCount int, doma
 	var wg sync.WaitGroup
 
 	var bar *progressbar.ProgressBar
+
+	// 扫描超时（秒），可通过 Conf.ScanTimeout 配置，兜底 2s
+	scanTimeout := time.Duration(Conf.ScanTimeout) * time.Second
+	if scanTimeout <= 0 {
+		scanTimeout = 2 * time.Second
+	}
 
 	// 定义一个适配器，把 logger 包装成 io.Writer
 	loggerAdapter := writerWrapper{l: l}
@@ -64,7 +70,7 @@ func RunScanPool(ctx context.Context, ipGroups [][]string, workerCount int, doma
 						return
 					}
 					// 执行扫描
-					res := ScanIP(ctx, ip, domain, 2*time.Second, latency)
+					res := ScanIP(ctx, ip, domain, scanTimeout, latency)
 
 					// 再次检查，防止在 ScanIP 完成期间 ctx 被取消
 					if ctx.Err() != nil {
@@ -120,94 +126,170 @@ func RunScanPool(ctx context.Context, ipGroups [][]string, workerCount int, doma
 	return finalResults
 }
 
-// 启动测速
+// deepTestWorkers 深度测速阶段的并发 worker 数
+const deepTestWorkers = 10
+
+// deepTestLimitFactor 深度测速的候选数量倍数：
+// 第一阶段（延迟过滤）可能通过几百上千个 IP，全部串行测速耗时为 N × 超时；
+// 只测延迟最优的前 outCount*factor 个，就足够优选出 outCount 个高质量 IP。
+const deepTestLimitFactor = 3
+
+// 启动测速（并发版）：worker 池并行测速，凑满 outCount 个合格 IP 即提前退出
 func RunDeepTest(ctx context.Context, outCount int, domain string, minSpeed float64, finalResults []FinalResult, l Logger) []FinalResult {
-	var finalSorted []FinalResult
-	var invalidIPs []IPAddr
-	outResults := 0
-
-	//limit := min(len(finalResults), outCount*2)
-
-	//for i := 0; i < limit; i++ {
-	for i := 0; i < len(finalResults); i++ {
-		select {
-		case <-ctx.Done():
-			l.WriteLog("🛑 深度测速已手动停止")
-			return finalSorted // 立即返回已经得到的结果
-		default:
-		}
-		bestIP := finalResults[i].IP
-
-		if Conf.Wsconnet != "" {
-			if !Conf.checkWSAvailability(bestIP, domain) {
-				l.WriteLog(fmt.Sprintf("⚠️ [%s] WS 连接被封锁，跳过测速\n", bestIP))
-				invalidIPs = append(invalidIPs, IPAddr{Address: bestIP}) // 记录失败者
-				continue
-			}
-		}
-
-		speed, err := TestSpeed(ctx, bestIP, domain, 5*time.Second, l)
-
-		if err != nil {
-			if ctx.Err() != nil {
-				return finalSorted
-			}
-			l.WriteLog(fmt.Sprintf("下载测速异常: %v [%s]\n", err, bestIP))
-			continue
-		} else if speed < minSpeed {
-			l.WriteLog(fmt.Sprintf("速率过低: [%s] 速度: %.2f MB/s\n", bestIP, speed))
-			continue
-		} else {
-			l.WriteLog(fmt.Sprintf("🚀 [%s] 速度: %.2f MB/s\n", bestIP, speed))
-		}
-
-		finalSorted = append(finalSorted, FinalResult{
-			IP:          bestIP,
-			DownloadMBs: speed,                   // 对应结构体中的 DownloadMBs 字段
-			Latency:     finalResults[i].Latency, // 别忘了把第一轮测得的延迟也带过来，方便存入 CSV
-			CreatedAt:   time.Now(),              // 记录这一刻的时间
-		})
-
-		outResults++
-		if outResults == outCount {
-			return finalSorted
-		}
+	if len(finalResults) == 0 {
+		return nil
 	}
 
-	Conf.SaveNotWork(invalidIPs)
+	var finalSorted []FinalResult
+	var invalidIPs []IPAddr
+	var mu sync.Mutex
+
+	// 只测延迟最优的前 outCount*factor 个 IP，避免串行测完所有通过第一阶段的 IP
+	limit := min(len(finalResults), outCount*deepTestLimitFactor)
+
+	// 内部 context：凑满 outCount 个合格 IP 或用户手动停止时，立即取消所有测速
+	testCtx, cancelTest := context.WithCancel(ctx)
+	defer cancelTest()
+
+	// 测速超时（秒），可通过 Conf.SpeedTimeout 配置，兜底 5s
+	speedTimeout := time.Duration(Conf.SpeedTimeout) * time.Second
+	if speedTimeout <= 0 {
+		speedTimeout = 5 * time.Second
+	}
+
+	// 共享进度条：显示已测完的 IP 数量（节流渲染，避免高并发下刷屏/闪烁）
+	loggerAdapter := writerWrapper{l: l}
+	bar := progressbar.NewOptions(limit,
+		progressbar.OptionSetWriter(loggerAdapter),
+		progressbar.OptionSetDescription("    正在深度测速"),
+		progressbar.OptionEnableColorCodes(l.GetColorCodes()),
+		progressbar.OptionShowBytes(false),
+		progressbar.OptionSetWidth(20),
+		progressbar.OptionSetTheme(l.GetTheme()),
+		progressbar.OptionThrottle(100*time.Millisecond),
+	)
+	defer bar.Close()
+
+	jobs := make(chan FinalResult)
+	var wg sync.WaitGroup
+	var passed int32 // 已凑齐的合格 IP 数
+
+	// 启动并发 worker（不超过候选数量）
+	workers := min(deepTestWorkers, limit)
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for res := range jobs {
+				// 已取消（用户停止或凑齐结果）则立即退出
+				if testCtx.Err() != nil {
+					return
+				}
+				bestIP := res.IP
+
+				if Conf.Wsconnet != "" {
+					if !Conf.checkWSAvailability(bestIP, domain) {
+						l.WriteLog(fmt.Sprintf("⚠️ [%s] WS 连接被封锁，跳过测速\n", bestIP))
+						mu.Lock()
+						invalidIPs = append(invalidIPs, IPAddr{Address: bestIP}) // 记录失败者
+						mu.Unlock()
+						bar.Add(1)
+						continue
+					}
+				}
+
+				speed, err := TestSpeed(testCtx, bestIP, domain, speedTimeout, l)
+				bar.Add(1)
+
+				if err != nil {
+					if testCtx.Err() != nil {
+						return // 被取消导致的错误，不算异常
+					}
+					// 看门狗因 2s 未收到首字节而取消：已打印"首字节超时，跳过"，此处静默跳过，避免重复/矛盾日志
+					if errors.Is(err, ErrFirstByteTimeout) {
+						continue
+					}
+					l.WriteLog(fmt.Sprintf("下载测速异常: %v [%s]\n", err, bestIP))
+					continue
+				} else if speed < minSpeed {
+					l.WriteLog(fmt.Sprintf("速率过低: [%s] 速度: %.2f MB/s\n", bestIP, speed))
+					continue
+				} else {
+					l.WriteLog(fmt.Sprintf("🚀 [%s] 速度: %.2f MB/s\n", bestIP, speed))
+				}
+
+				mu.Lock()
+				finalSorted = append(finalSorted, FinalResult{
+					IP:          bestIP,
+					DownloadMBs: speed,       // 对应结构体中的 DownloadMBs 字段
+					Latency:     res.Latency, // 把第一轮测得的延迟也带过来，方便存入 CSV
+					CreatedAt:   time.Now(),  // 记录这一刻的时间
+				})
+				mu.Unlock()
+
+				// 凑满 outCount 个合格 IP，取消剩余测速，提前退出
+				if atomic.AddInt32(&passed, 1) >= int32(outCount) {
+					cancelTest()
+					return
+				}
+			}
+		}()
+	}
+
+	// 投放任务
+	go func() {
+		defer close(jobs)
+		for i := 0; i < limit; i++ {
+			select {
+			case <-ctx.Done(): // 用户手动停止
+				cancelTest()
+				return
+			case <-testCtx.Done(): // 已凑齐结果，停止投放
+				return
+			case jobs <- finalResults[i]:
+			}
+		}
+	}()
+
+	wg.Wait()
+
+	if ctx.Err() != nil {
+		l.WriteLog("🛑 深度测速已手动停止")
+	} else {
+		Conf.SaveNotWork(invalidIPs)
+	}
 
 	// 按速度再次排序
 	sort.Slice(finalSorted, func(i, j int) bool {
 		return finalSorted[i].DownloadMBs > finalSorted[j].DownloadMBs
 	})
 
+	// 并发下可能多收集到几个合格结果，只保留速度最优的前 outCount 个
+	if len(finalSorted) > outCount {
+		finalSorted = finalSorted[:outCount]
+	}
+
 	return finalSorted
 }
 
 // 模拟检测逻辑
 func (c *ScanConfig) checkWSAvailability(ip string, host string) bool {
-	// 1. 确保 rawHost 带有协议前缀，否则 url.Parse 无法正确解析
-	parsedUrl := host
-	if !strings.HasPrefix(host, "https://") && !strings.HasPrefix(host, "http://") {
-		parsedUrl = "https://" + host
-	}
-
-	u, err := url.Parse(parsedUrl)
+	// 提取不含端口的主机名用于 TLS SNI；连接固定 443，WS URL 也用该主机名
+	hostName, err := extractHost(host)
 	if err != nil {
 		fmt.Printf("解析 Host 失败: %v\n", err)
 		return false
 	}
 
-	// fmt.Println("host: " + u.Host)
 	dialer := websocket.Dialer{
-		TLSClientConfig: &tls.Config{ServerName: u.Host},
+		TLSClientConfig: &tls.Config{ServerName: hostName},
 		NetDial: func(network, addr string) (net.Conn, error) {
 			return net.DialTimeout(network, ip+":443", 3*time.Second)
 		},
 	}
 
 	// 尝试建立连接：接收 conn 和 resp
-	conn, resp, err := dialer.Dial("wss://"+u.Host+c.Wsconnet, nil)
+	conn, resp, err := dialer.Dial("wss://"+hostName+c.Wsconnet, nil)
 	if err != nil {
 		// 1. 当 err != nil 且有 HTTP 响应（如 403/502 等）时，必须关闭 Body 释放连接资源
 		if resp != nil && resp.Body != nil {

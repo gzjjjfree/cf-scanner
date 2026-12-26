@@ -12,42 +12,55 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sync"
 	"time"
 
 	"github.com/gzjjjfree/cf-scanner/scanner"
 	"github.com/schollz/progressbar/v3"
 )
 
-// saveToCSV 保存详细报告
-func SaveToCSV(filename string, data []scanner.FinalResult) {
+// SaveToCSV 保存详细报告；写盘失败时返回错误，避免静默丢数据。
+func SaveToCSV(filename string, data []scanner.FinalResult) error {
 	// 1. 提取目录路径并创建 (例如 "result/result.csv")
 	dir := filepath.Dir(filename)
 
 	if err := os.MkdirAll(dir, 0755); err != nil {
-		log.Println("创建目录失败:", err)
-		return
+		return fmt.Errorf("创建目录失败: %v", err)
 	}
 
 	// 2. 创建文件
 	file, err := os.Create(filename)
 	if err != nil {
-		log.Println("创建文件失败:", err)
-		return
+		return fmt.Errorf("创建文件失败: %v", err)
 	}
-	defer file.Close()
 
 	writer := csv.NewWriter(file)
-	defer writer.Flush()
-
-	writer.Write([]string{"IP 地址", "延迟", "下载速度", "时间"})
+	if err := writer.Write([]string{"IP 地址", "延迟", "下载速度", "时间"}); err != nil {
+		file.Close()
+		return fmt.Errorf("写入 CSV 失败: %v", err)
+	}
 	for _, r := range data {
-		writer.Write([]string{
+		if err := writer.Write([]string{
 			r.IP,
 			r.Latency,
 			fmt.Sprintf("%.2f", r.DownloadMBs),
 			r.CreatedAt.Format("2006-01-02 15:04:05"), // Go 的标准时间格式化写法
-		})
+		}); err != nil {
+			file.Close()
+			return fmt.Errorf("写入 CSV 失败: %v", err)
+		}
 	}
+
+	// csv.Writer 缓冲写入，必须 Flush 并检查 Error 才能确认落盘成功
+	writer.Flush()
+	if err := writer.Error(); err != nil {
+		file.Close()
+		return fmt.Errorf("刷新 CSV 失败: %v", err)
+	}
+	if err := file.Close(); err != nil {
+		return fmt.Errorf("关闭文件失败: %v", err)
+	}
+	return nil
 }
 
 // saveToJSON 仅保存地址列表
@@ -68,7 +81,7 @@ func SaveToJSON(filename string, data []scanner.FinalResult) {
 	defer file.Close()
 
 	// 只需要 JSON 里显示 address 字段，
-	// FinalResult 里的其他字段在定义时加了 omitempty，且没有赋值时就会被隐藏
+	// FinalResult 的其他字段在定义时均标记为 json:"-"，序列化时会被省略
 	encoder := json.NewEncoder(file)
 	encoder.SetIndent("", "    ")
 	if err := encoder.Encode(data); err != nil {
@@ -76,13 +89,26 @@ func SaveToJSON(filename string, data []scanner.FinalResult) {
 	}
 }
 
-// 追加保存到指定 JSON 文件
+// appendJSONMu 保证同一进程内 AppendToJSONFile 的读-改-写串行化，
+// 避免并发调用时互相覆盖已经读到的内容。
+var appendJSONMu sync.Mutex
+
+// AppendToJSONFile 追加保存到指定 JSON 文件（按 address 去重）。
+//
+// 写入先写同目录临时文件再 os.Rename 覆盖目标，目标文件始终是完整的 JSON
+// 数组；写入中途进程崩溃也不会留下半截文件。
 func AppendToJSONFile(path string, newResults []scanner.FinalResult) error {
+	appendJSONMu.Lock()
+	defer appendJSONMu.Unlock()
+
 	var existingData []map[string]interface{}
 
 	// 尝试读取现有文件
 	fileData, err := os.ReadFile(path)
-	if err == nil && len(fileData) > 0 {
+	if err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("读取现有 JSON 文件失败: %v", err)
+	}
+	if len(fileData) > 0 {
 		// 如果文件存在且不为空，解析现有内容
 		if err := json.Unmarshal(fileData, &existingData); err != nil {
 			// 如果解析失败，说明原文件可能不是合法的 JSON 数组，记录警告并返回错误
@@ -91,26 +117,24 @@ func AppendToJSONFile(path string, newResults []scanner.FinalResult) error {
 		}
 	}
 
-	// 将新结果转换为 map 结构（为了只保留带 json 标签的字段）
-	// 这样做可以确保忽略那些标记为 `json:"-"` 的字段
+	// 用 map 去重，O(n+m)；同时避免新数据内部重复
+	seen := make(map[string]struct{}, len(existingData)+len(newResults))
+	for _, item := range existingData {
+		if address, ok := item["address"].(string); ok {
+			seen[address] = struct{}{}
+		}
+	}
+
 	for _, res := range newResults {
-		// 我们通过这种方式只提取带 json 标签的字段
-		item := map[string]interface{}{
+		if _, exists := seen[res.IP]; exists {
+			continue
+		}
+		// 只保留带 json 标签的字段（这里就是 address），
+		// 这样可以确保忽略那些标记为 `json:"-"` 的字段
+		existingData = append(existingData, map[string]interface{}{
 			"address": res.IP,
-		}
-
-		// 可选：在这里做去重逻辑
-		isDuplicate := false
-		for _, existing := range existingData {
-			if existing["address"] == res.IP {
-				isDuplicate = true
-				break
-			}
-		}
-
-		if !isDuplicate {
-			existingData = append(existingData, item)
-		}
+		})
+		seen[res.IP] = struct{}{}
 	}
 
 	// 序列化回 JSON 数组（带缩进方便阅读）
@@ -119,8 +143,60 @@ func AppendToJSONFile(path string, newResults []scanner.FinalResult) error {
 		return err
 	}
 
-	// 覆盖写入文件
-	return os.WriteFile(path, updatedJSON, 0644)
+	// 原子写入：临时文件 + rename，不覆盖写入原文件
+	return writeFileAtomic(path, updatedJSON)
+}
+
+// writeFileAtomic 把 data 原子地写入 path：先写同目录临时文件并刷盘，
+// 再重命名覆盖目标，避免写入中途崩溃留下半截文件。
+func writeFileAtomic(path string, data []byte) error {
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, "."+filepath.Base(path)+".*.tmp")
+	if err != nil {
+		return fmt.Errorf("创建临时文件失败: %v", err)
+	}
+	tmpName := tmp.Name()
+	committed := false
+	closed := false
+	defer func() {
+		if !committed {
+			if !closed {
+				tmp.Close()
+			}
+			os.Remove(tmpName)
+		}
+	}()
+
+	if _, err := tmp.Write(data); err != nil {
+		return fmt.Errorf("写入临时文件失败: %v", err)
+	}
+	if err := tmp.Sync(); err != nil {
+		return fmt.Errorf("刷新临时文件失败: %v", err)
+	}
+	if err := tmp.Close(); err != nil {
+		return fmt.Errorf("关闭临时文件失败: %v", err)
+	}
+	closed = true
+
+	// 保留目标文件权限；CreateTemp 默认 0600
+	mode := os.FileMode(0644)
+	if info, statErr := os.Stat(path); statErr == nil {
+		mode = info.Mode().Perm()
+	}
+	if err := os.Chmod(tmpName, mode); err != nil {
+		return fmt.Errorf("设置临时文件权限失败: %v", err)
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		return fmt.Errorf("替换 JSON 文件失败: %v", err)
+	}
+	committed = true
+
+	// 让目录条目落盘（POSIX 支持，失败不影响文件本身的完整性）
+	if d, err := os.Open(dir); err == nil {
+		_ = d.Sync()
+		_ = d.Close()
+	}
+	return nil
 }
 
 // 从 CF 官网下载 IP 列表并保存

@@ -8,8 +8,11 @@ import (
 	"math/rand"
 	"net"
 	"os"
+	"path/filepath"
 	"strings"
+	"time"
 
+	"github.com/gzjjjfree/cf-scanner/internal/notwork"
 	"github.com/schollz/progressbar/v3"
 )
 
@@ -61,6 +64,9 @@ func (w writerWrapper) Write(p []byte) (n int, err error) {
 	return len(p), nil
 }
 
+// downloadIPList 允许测试替换实际的下载实现。
+var downloadIPListFile = DownloadFile
+
 func ParseIP(ctx context.Context, ipFile string, testCount int, l Logger) ([][]string, int) {
 	// --- 新增：读取黑名单 ---
 	blacklist := readBlacklist("notwork.json")
@@ -68,24 +74,59 @@ func ParseIP(ctx context.Context, ipFile string, testCount int, l Logger) ([][]s
 	// 读取并解析 IP 段文件
 	cidrList, isJSONInput, err := ReadLines(ipFile)
 	if err != nil {
-		l.WriteLog(fmt.Sprintln("读取 IP 文件出错, 正下载 IP 文件重新读取......！"))
-		derr := DownloadFile(ctx, "https://www.cloudflare.com/ips-v4", "ip.txt", BridgeLogger)
-		if derr != nil {
-			l.WriteLog(fmt.Sprintf("无法下载 IP 文件: %v\n请多尝试几次或自行下载: https://www.cloudflare.com/ips-v4", derr))
+		if !os.IsNotExist(err) {
+			// 文件存在但无法读取（权限、路径不是文件等），不要覆盖用户的数据
+			l.WriteLog(fmt.Sprintf("无法读取 IP 文件 %s: %v\n请检查文件路径、权限及文件格式\n", ipFile, err))
 			return nil, 0
 		}
-		cidrList, isJSONInput, err = ReadLines("ip.txt")
+
+		l.WriteLog(fmt.Sprintf("读取 IP 文件出错, 正下载 IP 文件重新读取......！\n目标路径: %s\n", ipFile))
+		if dir := filepath.Dir(ipFile); dir != "." {
+			if merr := os.MkdirAll(dir, 0o755); merr != nil {
+				l.WriteLog(fmt.Sprintf("无法创建 IP 文件所在目录 %s: %v\n", dir, merr))
+				return nil, 0
+			}
+		}
+		derr := downloadIPListFile(ctx, "https://www.cloudflare.com/ips-v4", ipFile, l)
+		if derr != nil {
+			l.WriteLog(fmt.Sprintf("无法下载 IP 文件: %v\n请多尝试几次或自行下载: https://www.cloudflare.com/ips-v4\n目标路径: %s", derr, ipFile))
+			return nil, 0
+		}
+		cidrList, isJSONInput, err = ReadLines(ipFile)
 		if err != nil {
-			l.WriteLog(fmt.Sprintf("无法读取 IP 文件: %v\n请把合适的 IP 文件放在根目录下\n", err))
+			l.WriteLog(fmt.Sprintf("无法读取 IP 文件 %s: %v\n请检查文件路径及文件格式\n", ipFile, err))
 			return nil, 0
 		}
 	}
 
 	// 每段分别取样
-	var ipGroups [][]string
+	ipGroups, actualTaskCount, invalidEntries := buildIPGroups(cidrList, isJSONInput, testCount, blacklist, l)
+	if len(invalidEntries) > 0 {
+		l.WriteLog(fmt.Sprintf("IP 解析完成：共 %d 个条目，其中 %d 个格式错误条目已跳过（请检查 IP 文件）\n", len(cidrList), len(invalidEntries)))
+		if len(invalidEntries) == len(cidrList) {
+			l.WriteLog("IP 文件中所有条目格式均无效，没有可扫描的 IP，结束扫描！\n")
+		}
+	}
 
-	for _, cidr := range cidrList {
-		ips, _ := ParseCIDR(cidr)
+	logMsg := fmt.Sprintf("解析完成，总计 %d 个 IP，开始随机抽样扫描...\n", actualTaskCount)
+	l.WriteLog(logMsg)
+	return ipGroups, actualTaskCount
+}
+
+// buildIPGroups 逐条解析 CIDR/IP 并按需取样。
+// 格式错误的条目会记录日志并收集到 invalidEntries 中，确保不会被静默跳过。
+func buildIPGroups(cidrList []string, isJSONInput bool, testCount int, blacklist map[string]struct{}, l Logger) ([][]string, int, []string) {
+	var ipGroups [][]string
+	var invalidEntries []string
+
+	for i, cidr := range cidrList {
+		ips, err := ParseCIDR(cidr)
+		if err != nil {
+			// 格式错误的条目不能静默跳过，必须告知用户该条目未被扫描
+			l.WriteLog(fmt.Sprintf("IP 条目 [%d] [%s] 格式无效，已跳过: %v\n", i+1, cidr, err))
+			invalidEntries = append(invalidEntries, cidr)
+			continue
+		}
 
 		// --- 过滤黑名单中的 IP ---
 		var filteredIps []string
@@ -124,28 +165,21 @@ func ParseIP(ctx context.Context, ipFile string, testCount int, l Logger) ([][]s
 		}
 	}
 
-	logMsg := fmt.Sprintf("解析完成，总计 %d 个 IP，开始随机抽样扫描...\n", actualTaskCount)
-	l.WriteLog(logMsg)
-	return ipGroups, actualTaskCount
+	return ipGroups, actualTaskCount, invalidEntries
 }
 
-// readBlacklist 从指定的 JSON 文件中读取黑名单 IP，并返回一个包含这些 IP 的 map
+// readBlacklist 读取指定的 JSON 文件中的黑名单 IP，并返回一个包含这些 IP 的 map。
+// 已过期或无记录时间（旧格式）的条目会被忽略，避免永久拉黑。
 func readBlacklist(filename string) map[string]struct{} {
-	blacklist := make(map[string]struct{})
-	data, err := os.ReadFile(filename)
+	valid, err := notwork.Load(filename, time.Now())
 	if err != nil {
-		return blacklist // 如果文件不存在或读取失败，返回空 map
+		fmt.Printf("读取黑名单 %s 失败: %v\n", filename, err)
+		return map[string]struct{}{}
 	}
 
-	// 定义匹配 JSON 的临时结构体
-	var entries []struct {
-		Address string `json:"address"`
-	}
-
-	if err := json.Unmarshal(data, &entries); err == nil {
-		for _, entry := range entries {
-			blacklist[entry.Address] = struct{}{}
-		}
+	blacklist := make(map[string]struct{}, len(valid))
+	for ip := range valid {
+		blacklist[ip] = struct{}{}
 	}
 	return blacklist
 }
