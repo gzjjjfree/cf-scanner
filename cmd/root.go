@@ -80,21 +80,40 @@ var rootCmd = &cobra.Command{
 
 		// 优先处理版本号逻辑
 		if scanner.Conf.DownloadV5 {
-			fmt.Printf("正在下载 v5-result\n")
-			targetURL := utils.GetDownloadURL("https://github.com/gzjjjfree/v5-result/releases/download", "custom-build", "v5-result") // 这里可以换成你动态获取的最新版本号
+			fmt.Printf("正在下载 v5-result (release tag: %s)\n", scanner.Conf.V5Tag)
+			targetURL := utils.GetDownloadURL("https://github.com/gzjjjfree/v5-result/releases/download", scanner.Conf.V5Tag, "v5-result")
 			fileName := path.Base(targetURL)
 
 			// 1. 获取可执行文件所在的目录
-			exePath, _ := os.Executable()
+			exePath, err := os.Executable()
+			if err != nil {
+				fmt.Printf("无法获取可执行文件路径: %v\n", err)
+				return
+			}
 			exeDir := filepath.Dir(exePath) // 获取 /home/.../build/bin 这个目录
 
 			// 2. 拼接完整的目标路径
 			fullPath := filepath.Join(exeDir, fileName)
 			fmt.Println("下载目录在: ", exeDir)
-			err := utils.DownloadFile(ctx, targetURL, fullPath, BridgeLogger)
-			if err == nil {
-				fmt.Println(utils.DownloadMsg)
+
+			// 3. 完整性校验：优先使用用户通过 --v5-sha256 固定的摘要，
+			//    否则向 GitHub API 获取该 release 资产的官方 digest；
+			//    API 不可达时告警并跳过校验（下载仍走 HTTPS）。
+			expectedSHA256 := scanner.Conf.V5SHA256
+			if expectedSHA256 == "" {
+				if digest, derr := utils.FetchGitHubAssetDigest(ctx, "gzjjjfree/v5-result", scanner.Conf.V5Tag, fileName); derr != nil {
+					fmt.Printf("⚠️ 无法获取官方校验和 (%v)，跳过完整性校验\n", derr)
+				} else {
+					expectedSHA256 = digest
+					fmt.Printf("已获取官方 SHA256: %s\n", digest)
+				}
 			}
+
+			if derr := utils.DownloadVerifiedExecutable(ctx, targetURL, fullPath, expectedSHA256, BridgeLogger); derr != nil {
+				fmt.Printf("下载失败: %v\n", derr)
+				return
+			}
+			fmt.Println(utils.DownloadMsg)
 			return
 		}
 
@@ -238,6 +257,8 @@ func init() {
 	rootCmd.Flags().StringVarP(&scanner.Conf.JsonPath, "push-json", "p", "./okresult.json", "输出到指定 JSON 文件的路径 (追加模式)")
 	rootCmd.Flags().BoolVarP(&scanner.Conf.AppendMode, "append", "a", false, "是否使用追加模式写入文件")
 	rootCmd.Flags().BoolVarP(&scanner.Conf.DownloadV5, "downloadv5", "y", false, "是否下载 v2ray 定制版 v5-result")
+	rootCmd.Flags().StringVar(&scanner.Conf.V5Tag, "v5-tag", "custom-build", "v5-result 下载的 release tag（可固定到具体版本以获得可复现的构建）")
+	rootCmd.Flags().StringVar(&scanner.Conf.V5SHA256, "v5-sha256", "", "可选：固定 v5-result 可执行文件的 SHA256，下载后强制校验，不匹配则拒绝")
 
 	// 4. 其他
 	rootCmd.Flags().BoolVarP(&scanner.Conf.ShowVer, "version", "v", false, "显示版本号")

@@ -105,11 +105,19 @@ func (a *SimpleApp) StartScan(cmd WSMessage) {
 		scanner.Status.WaitStop = true
 		a.stopScan()
 	case "download":
-		targetURL := utils.GetDownloadURL("https://github.com/gzjjjfree/v5-result/releases/download", "custom-build", "v5-result") // 这里可以换成你动态获取的最新版本号
+		tag := scanner.Conf.V5Tag
+		if tag == "" {
+			tag = "custom-build"
+		}
+		targetURL := utils.GetDownloadURL("https://github.com/gzjjjfree/v5-result/releases/download", tag, "v5-result")
 		fileName := path.Base(targetURL)
 
 		// 1. 获取可执行文件所在的目录
-		exePath, _ := os.Executable()
+		exePath, err := os.Executable()
+		if err != nil {
+			BridgeLogger.WriteLog(fmt.Sprintf("无法获取可执行文件路径: %v\n", err))
+			return
+		}
 		exeDir := filepath.Dir(exePath) // 获取 /home/.../build/bin 这个目录
 
 		// 2. 拼接完整的目标路径
@@ -125,14 +133,29 @@ func (a *SimpleApp) StartScan(cmd WSMessage) {
 		BridgeLogger.Ctx = appCtx
 		scanner.StatusMutex.Unlock()
 
-		BridgeLogger.WriteLog("正在下载 v5-result\n")
+		BridgeLogger.WriteLog(fmt.Sprintf("正在下载 v5-result (release tag: %s)\n", tag))
 		BridgeLogger.WriteLog(fmt.Sprintln("下载目录在: ", exeDir))
 
 		go func(ctx context.Context) {
 			broadcastStatus(ctx, "is_downloading", true)
-			err := utils.DownloadFile(ctx, targetURL, fullPath, BridgeLogger)
-			if err == nil {
-				runtime.EventsEmit(ctx, "scan_log", WSMessage{Type: "directions", Data: utils.DownloadMsg})				
+
+			// 完整性校验：优先使用固定的 SHA256，否则向 GitHub API
+			// 获取该 release 资产的官方 digest；API 不可达时告警并跳过校验。
+			expectedSHA256 := scanner.Conf.V5SHA256
+			if expectedSHA256 == "" {
+				if digest, derr := utils.FetchGitHubAssetDigest(ctx, "gzjjjfree/v5-result", tag, fileName); derr != nil {
+					BridgeLogger.WriteLog(fmt.Sprintf("⚠️ 无法获取官方校验和 (%v)，跳过完整性校验\n", derr))
+				} else {
+					expectedSHA256 = digest
+					BridgeLogger.WriteLog(fmt.Sprintf("已获取官方 SHA256: %s\n", digest))
+				}
+			}
+
+			err := utils.DownloadVerifiedExecutable(ctx, targetURL, fullPath, expectedSHA256, BridgeLogger)
+			if err != nil {
+				BridgeLogger.WriteLog(fmt.Sprintf("下载失败: %v\n", err))
+			} else {
+				runtime.EventsEmit(ctx, "scan_log", WSMessage{Type: "directions", Data: utils.DownloadMsg})
 			}
 			broadcastStatus(ctx, "is_downloading", false)
 		}(appCtx)

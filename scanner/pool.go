@@ -45,7 +45,8 @@ func RunScanPool(ctx context.Context, ipGroups [][]string, workerCount int, doma
 	// 定义一个适配器，把 logger 包装成 io.Writer
 	loggerAdapter := writerWrapper{l: l}
 
-	// 初始化进度条
+	// 初始化进度条（节流渲染：Add 频率与扫描吞吐耦合，每次渲染都会经
+	// writerWrapper → WriteLog → fmt.Print/EventsEmit，高并发下必须限流）
 	bar = progressbar.NewOptions(total,
 		progressbar.OptionSetWriter(loggerAdapter),
 		progressbar.OptionSetDescription("    正在扫描 IP"),
@@ -53,6 +54,7 @@ func RunScanPool(ctx context.Context, ipGroups [][]string, workerCount int, doma
 		progressbar.OptionShowBytes(false), // 扫描不是字节，关闭它
 		progressbar.OptionSetWidth(20),
 		progressbar.OptionSetTheme(l.GetTheme()),
+		progressbar.OptionThrottle(100*time.Millisecond),
 	)
 
 	defer bar.Close()
@@ -274,6 +276,13 @@ func RunDeepTest(ctx context.Context, outCount int, domain string, minSpeed floa
 
 // 模拟检测逻辑
 func (c *ScanConfig) checkWSAvailability(ip string, host string) bool {
+	// 防御性校验：Wsconnet 会被直接拼接进 wss:// URL，
+	// 必须确保其为安全纯路径，防止注入 query/fragment/userinfo 改变请求语义或劫持目标主机
+	if c.Wsconnet != "" && !IsValidWSPath(c.Wsconnet) {
+		fmt.Printf("WS 路径非法，拒绝发起连接: %q\n", c.Wsconnet)
+		return false
+	}
+
 	// 提取不含端口的主机名用于 TLS SNI；连接固定 443，WS URL 也用该主机名
 	hostName, err := extractHost(host)
 	if err != nil {
@@ -281,6 +290,8 @@ func (c *ScanConfig) checkWSAvailability(ip string, host string) bool {
 		return false
 	}
 
+	// 统一校验策略：直连测速 IP 但 SNI 设为目标域名，证书校验正常进行，
+	// 与 ScanIP/TestSpeed 保持一致（均不跳过证书校验，避免 MITM）。
 	dialer := websocket.Dialer{
 		TLSClientConfig: &tls.Config{ServerName: hostName},
 		NetDial: func(network, addr string) (net.Conn, error) {

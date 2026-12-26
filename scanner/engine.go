@@ -42,9 +42,12 @@ func ScanIP(ctx context.Context, ip string, domain string, timeout time.Duration
 	defer conn.Close()
 
 	// TLS 握手测试
+	// 统一校验策略：与 checkWSAvailability 一致，不跳过证书校验。
+	// 虽然是直连 IP，但 ServerName(SNI) 设为目标域名，CF 边缘节点按 SNI
+	// 返回该域名的证书，证书主机名与 SNI 匹配，校验可正常通过；
+	// 若某 IP 返回无效/不匹配证书，说明该 IP 不可用，判为失败是正确行为。
 	tlsConn := tls.Client(conn, &tls.Config{
-		ServerName:         sni,
-		InsecureSkipVerify: true,
+		ServerName: sni,
 	})
 
 	// TLS 握手没有直接传 ctx 的方法, 在握手前检查一次 ctx
@@ -101,9 +104,9 @@ func TestSpeed(parentCtx context.Context, ip string, domain string, timeout time
 	// 创建一个自定义的传输层
 	transport := &http.Transport{
 		TLSClientConfig: &tls.Config{
-			// 这一行非常重要：跳过证书过期、域名不匹配等所有校验
-			InsecureSkipVerify: true,
-			// 记得带上 SNI
+			// 统一校验策略：与 checkWSAvailability 一致，不跳过证书校验。
+			// 直连测速 IP 但 ServerName(SNI) 设为目标域名，证书按 SNI 匹配，
+			// 校验可正常通过；同时避免测速连接被 MITM。
 			ServerName: hostDomain,
 		},
 		// 核心逻辑：强制将所有连接指向指定的测速 IP

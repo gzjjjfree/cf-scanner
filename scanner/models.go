@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -67,6 +68,8 @@ type ScanConfig struct {
 	ShowWeb      bool    `json:"show_web"`    // 是否启用 web GUI
 	ShouldRun    bool    `json:"should_run"`  // 运行扫描
 	DownloadV5   bool    // 是否下载 v5-result
+	V5Tag        string  // v5-result 下载的 release tag，默认 custom-build，可固定到具体版本
+	V5SHA256     string  // 可选：固定 v5-result 可执行文件的期望 SHA256，下载后强制校验
 	Wsconnet     string  `json:"wsconnet"`      // WS 路径
 	SpeedTimeout int     `json:"speed_timeout"` // 深度测速阶段每个 IP 的超时时间（秒）
 	ScanTimeout  int     `json:"scan_timeout"`  // 扫描阶段每个 IP 的超时时间（秒，TCP 拨号 + TLS 握手）
@@ -110,13 +113,54 @@ func (conf *ScanConfig) Check() {
 		conf.SniDomain = "speed.cloudflare.com/__down?bytes=100000000" // 给予默认值
 	}
 
-	if conf.OutPrefix == "" {
-		conf.OutPrefix = "result/result" // 给予默认值
+	// Wsconnet 会被拼接进 wss:// URL，非法路径（可注入 query/fragment/主机）直接清空禁用，
+	// 并打印告警避免用户误以为 WS 检测仍在生效
+	if conf.Wsconnet != "" && !IsValidWSPath(conf.Wsconnet) {
+		fmt.Printf("⚠️ WS 路径非法（仅允许以 / 开头的纯路径，不能包含 ? # @ \\ 空白或控制字符）: %q，已忽略 WS 检测配置\n", conf.Wsconnet)
+		conf.Wsconnet = ""
 	}
 
-	if conf.JsonPath == "" {
-		conf.JsonPath = "okresult.json" // 给予默认值
+	// OutPrefix/JsonPath 用户可控且直接参与文件写入路径，统一清洗并
+	// 限制在当前工作目录内，防止 ../ 或越界绝对路径把结果写到预期目录之外
+	conf.OutPrefix = sanitizeOutputPath(conf.OutPrefix, "result/result")
+	conf.JsonPath = sanitizeOutputPath(conf.JsonPath, "okresult.json")
+
+	if conf.V5Tag == "" {
+		conf.V5Tag = "custom-build" // 默认下载浮动 tag，可用 --v5-tag 固定版本
 	}
+}
+
+// sanitizeOutputPath 清洗输出路径并限制其落在当前工作目录内。
+// OutPrefix/JsonPath 来自用户输入（CLI 参数或前端传参），直接参与文件写入：
+//   - filepath.Clean 消除 "."、多余分隔符等冗余成分；
+//   - 空路径、"."、根目录等无意义路径回退到默认值；
+//   - 相对路径经 ../ 越界、或绝对路径在工作目录之外时，同样回退到默认值，
+//     避免把扫描结果写到预期目录之外（本地 CLI 自伤场景，风险低但需防御）。
+//
+// 与 Check() 的容错风格一致：非法时打印告警并回退默认值，而不是报错退出。
+func sanitizeOutputPath(p, defaultPath string) string {
+	cleaned := filepath.Clean(strings.TrimSpace(p))
+	if cleaned == "" || cleaned == "." || cleaned == string(filepath.Separator) {
+		fmt.Printf("⚠️ 输出路径无效: %q，已使用默认值 %s\n", p, defaultPath)
+		return defaultPath
+	}
+
+	wd, err := os.Getwd()
+	if err != nil {
+		// 拿不到工作目录时无法做越界校验，至少保证路径已清洗
+		return cleaned
+	}
+
+	abs := cleaned
+	if !filepath.IsAbs(abs) {
+		abs = filepath.Join(wd, cleaned)
+	}
+	rel, err := filepath.Rel(wd, abs)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		fmt.Printf("⚠️ 输出路径越界（仅允许写入工作目录 %s 内）: %q，已使用默认值 %s\n", wd, p, defaultPath)
+		return defaultPath
+	}
+	return cleaned
 }
 
 func IsValidURL(str string) bool {
@@ -125,6 +169,28 @@ func IsValidURL(str string) bool {
 	if err != nil || u.Scheme == "" || u.Host == "" {
 		u, err = url.Parse("https://" + str)
 		if err != nil || u.Scheme == "" || u.Host == "" {
+			return false
+		}
+	}
+	return true
+}
+
+// IsValidWSPath 校验 WS 路径是否为安全的纯路径：
+// 必须以 "/" 开头，且不能包含 "?", "#", "@", "\"、空白或控制字符。
+// Wsconnet 会被直接拼接进 "wss://"+host+path 的 URL 中，若缺少此校验：
+//   - 不以 "/" 开头且含 "@"（如 "@evil.com"）会把 URL 解析成 host@evil.com，劫持目标主机；
+//   - "?" / "#" 可注入 query/fragment，改变请求语义；
+//   - 空白/控制字符可破坏 URL 结构。
+func IsValidWSPath(s string) bool {
+	// 拒绝空串、缺少前导 "/"、以及 "//" 开头的协议相对路径变形
+	if s == "" || s[0] != '/' || strings.HasPrefix(s, "//") {
+		return false
+	}
+	for _, r := range s {
+		if r == '?' || r == '#' || r == '@' || r == '\\' || r == ' ' {
+			return false
+		}
+		if r < 0x20 || r == 0x7f {
 			return false
 		}
 	}

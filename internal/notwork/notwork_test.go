@@ -21,6 +21,27 @@ func writeEntries(t *testing.T, path string, entries []Entry) {
 	}
 }
 
+func TestLoadMissingFileReturnsEmptyMap(t *testing.T) {
+	path := filepath.Join(t.TempDir(), DefaultPath)
+	got, err := Load(path, time.Now())
+	if err != nil {
+		t.Fatalf("Load on missing file should succeed with an empty map, got error: %v", err)
+	}
+	if len(got) != 0 {
+		t.Fatalf("expected empty map for missing file, got %v", got)
+	}
+}
+
+func TestLoadCorruptedFileReturnsError(t *testing.T) {
+	path := filepath.Join(t.TempDir(), DefaultPath)
+	if err := os.WriteFile(path, []byte("{ not json"), 0o644); err != nil {
+		t.Fatalf("write corrupted file: %v", err)
+	}
+	if _, err := Load(path, time.Now()); err == nil {
+		t.Fatal("Load should return an error for a corrupted blacklist file")
+	}
+}
+
 func TestLoadExpiresEntriesAndLegacyFormat(t *testing.T) {
 	path := filepath.Join(t.TempDir(), DefaultPath)
 	now := time.Now()

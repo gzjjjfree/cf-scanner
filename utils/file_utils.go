@@ -2,22 +2,43 @@ package utils
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/csv"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/gzjjjfree/cf-scanner/scanner"
 	"github.com/schollz/progressbar/v3"
 )
+
+// downloadClient 是文件下载共用的 HTTP 客户端：对 DNS/TCP 拨号、TLS 握手、
+// 响应头分别设置超时，并带整体超时，避免对端挂起时请求永久卡死。
+var downloadClient = &http.Client{
+	Timeout: 10 * time.Minute,
+	Transport: &http.Transport{
+		DialContext:           (&net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+		TLSHandshakeTimeout:   15 * time.Second,
+		ResponseHeaderTimeout: 30 * time.Second,
+		IdleConnTimeout:       90 * time.Second,
+		MaxIdleConns:          10,
+	},
+}
+
+// githubAPIClient 用于 GitHub API 调用（获取 release 资产校验和），超时更短。
+var githubAPIClient = &http.Client{Timeout: 30 * time.Second}
 
 // SaveToCSV 保存详细报告；写盘失败时返回错误，避免静默丢数据。
 func SaveToCSV(filename string, data []scanner.FinalResult) error {
@@ -199,15 +220,18 @@ func writeFileAtomic(path string, data []byte) error {
 	return nil
 }
 
-// 从 CF 官网下载 IP 列表并保存
-func DownloadFile(ctx context.Context, url string, filename string, l Logger) error {
+// downloadToFile 把 url 的内容下载到 filename：先写入同目录临时文件，
+// 下载完成（且可选通过 SHA256 校验）后才重命名覆盖目标，避免留下半截文件。
+// expectedSHA256 非空时强制校验，不匹配则丢弃临时文件并返回错误；
+// mode 为下载完成后设置的目标文件权限（可执行文件传 0755，Windows 上忽略）。
+func downloadToFile(ctx context.Context, downloadURL, filename, expectedSHA256 string, mode os.FileMode, l Logger) error {
 	// 1. 创建带有 Context 的请求
-	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
+	req, err := http.NewRequestWithContext(ctx, "GET", downloadURL, nil)
 	if err != nil {
 		return err
 	}
 
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := downloadClient.Do(req)
 	if err != nil {
 		// 如果是因为取消导致的错误，直接返回
 		if errors.Is(err, context.Canceled) {
@@ -222,12 +246,23 @@ func DownloadFile(ctx context.Context, url string, filename string, l Logger) er
 		return fmt.Errorf("服务器返回状态码异常: %d", resp.StatusCode)
 	}
 
-	// 2. 创建目标文件
-	out, err := os.Create(filename)
-	if err != nil {
-		return fmt.Errorf("创建文件失败: %v", err)
+	// 2. 先写同目录临时文件，校验通过后再原子替换目标文件
+	dir := filepath.Dir(filename)
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		return fmt.Errorf("创建目录失败: %v", err)
 	}
-	defer out.Close()
+	tmp, err := os.CreateTemp(dir, "."+filepath.Base(filename)+".*.download")
+	if err != nil {
+		return fmt.Errorf("创建临时文件失败: %v", err)
+	}
+	tmpName := tmp.Name()
+	committed := false
+	defer func() {
+		if !committed {
+			tmp.Close()
+			os.Remove(tmpName) // 任何失败路径都清理残留的临时文件
+		}
+	}()
 
 	loggerAdapter := writerWrapper{l: l}
 	l.WriteLog(fmt.Sprintf("📂 目标路径: %s\n", filename))
@@ -249,23 +284,106 @@ func DownloadFile(ctx context.Context, url string, filename string, l Logger) er
 	)
 	defer bar.Close()
 
-	// io.Copy 默认不可中断，我们需要手动在循环中检查 Context 状态
-	_, err = copyWithContext(ctx, io.MultiWriter(out, bar), resp.Body)
+	// io.Copy 默认不可中断，我们需要手动在循环中检查 Context 状态；
+	// 同时用 sha256 ewriter 在流式写入的过程中计算文件摘要。
+	hasher := sha256.New()
+	_, err = copyWithContext(ctx, io.MultiWriter(tmp, bar, hasher), resp.Body)
 	bar.Finish()
 
 	if err != nil {
 		if errors.Is(err, context.Canceled) {
 			l.WriteLog("\n下载任务已手动停止\n")
-			// 任务停止后，删除未下载完的残留文件
-			out.Close()
-			os.Remove(filename)
 			return err
 		}
 		return err
 	}
 
+	// 3. 完整性校验：期望值非空时强制匹配，否则仅记录实际摘要
+	got := hex.EncodeToString(hasher.Sum(nil))
+	if expectedSHA256 != "" {
+		want := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(expectedSHA256), "sha256:"))
+		if got != want {
+			return fmt.Errorf("SHA256 校验失败: 期望 %s, 实际 %s（文件可能被篡改或下载不完整，已丢弃）", want, got)
+		}
+		l.WriteLog(fmt.Sprintf("✅ SHA256 校验通过: %s\n", got))
+	} else {
+		l.WriteLog(fmt.Sprintf("⚠️ 未提供校验和，跳过完整性校验 (实际 SHA256: %s)\n", got))
+	}
+
+	// 4. 刷盘、设置权限（可执行文件），再原子重命名到目标路径
+	if err := tmp.Sync(); err != nil {
+		return fmt.Errorf("刷新临时文件失败: %v", err)
+	}
+	if runtime.GOOS != "windows" {
+		if err := tmp.Chmod(mode); err != nil {
+			return fmt.Errorf("设置文件权限失败: %v", err)
+		}
+	}
+	if err := tmp.Close(); err != nil {
+		return fmt.Errorf("关闭临时文件失败: %v", err)
+	}
+	if err := os.Rename(tmpName, filename); err != nil {
+		return fmt.Errorf("替换目标文件失败: %v", err)
+	}
+	committed = true
+
 	l.WriteLog(fmt.Sprintln("\n下载完成:", filename))
 	return nil
+}
+
+// DownloadFile 从远端下载文件并保存（不做校验和校验）。
+func DownloadFile(ctx context.Context, downloadURL string, filename string, l Logger) error {
+	return downloadToFile(ctx, downloadURL, filename, "", 0644, l)
+}
+
+// DownloadVerifiedExecutable 下载可执行文件并校验 SHA256。
+// expectedSHA256 非空时强制校验，不匹配则丢弃文件并返回错误；
+// 非 Windows 平台下载完成后设置 0755 权限，使其可直接运行。
+func DownloadVerifiedExecutable(ctx context.Context, downloadURL, filename, expectedSHA256 string, l Logger) error {
+	return downloadToFile(ctx, downloadURL, filename, expectedSHA256, 0755, l)
+}
+
+// FetchGitHubAssetDigest 从 GitHub Releases API 获取指定 release 资产的
+// SHA256 摘要（API 返回的 digest 字段由 GitHub 在资产上传时计算）。
+// repoSlug 形如 "owner/repo"，tag 为 release tag，assetName 为资产文件名。
+func FetchGitHubAssetDigest(ctx context.Context, repoSlug, tag, assetName string) (string, error) {
+	apiURL := fmt.Sprintf("https://api.github.com/repos/%s/releases/tags/%s", repoSlug, url.PathEscape(tag))
+	req, err := http.NewRequestWithContext(ctx, "GET", apiURL, nil)
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("User-Agent", "cf-scanner")
+
+	resp, err := githubAPIClient.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("请求 GitHub API 失败: %v", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode == http.StatusNotFound {
+		return "", fmt.Errorf("GitHub 上不存在 tag %q 的 release 或资产 %q", tag, assetName)
+	}
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("GitHub API 返回状态码异常: %d", resp.StatusCode)
+	}
+
+	var release struct {
+		Assets []struct {
+			Name   string `json:"name"`
+			Digest string `json:"digest"`
+		} `json:"assets"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&release); err != nil {
+		return "", fmt.Errorf("解析 GitHub API 响应失败: %v", err)
+	}
+
+	for _, asset := range release.Assets {
+		if asset.Name == assetName && asset.Digest != "" {
+			return strings.TrimPrefix(asset.Digest, "sha256:"), nil
+		}
+	}
+	return "", fmt.Errorf("release %q 中未找到资产 %q 的校验和", tag, assetName)
 }
 
 // 辅助函数：支持 Context 的拷贝
@@ -303,13 +421,13 @@ func GetDownloadURL(baseURL string, version string, repoName string) string {
 	//https://github.com/gzjjjfree/v5-result/releases/download/custom-build/v5-result-windows-amd64.exe
 	var osName, arch, extension string
 
-	// 判定操作系统
+	// 判定操作系统（资产命名须与 v5-result release 一致：windows/darwin/linux）
 	switch runtime.GOOS {
 	case "windows":
 		osName = "windows"
 		extension = ".exe"
 	case "darwin": // macOS
-		osName = "macos"
+		osName = "darwin"
 		extension = ""
 	case "linux":
 		osName = "linux"

@@ -9,8 +9,6 @@ import (
 )
 
 func main() {
-	runtime.GOMAXPROCS(runtime.NumCPU())
-
 	if len(os.Args) == 1 {
 		fmt.Println("\n[提示] 终端已就绪。")
 		fmt.Println("请输入命令： ./cf-scanner.exe -h 查看帮助信息")

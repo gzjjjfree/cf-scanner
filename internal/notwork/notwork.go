@@ -40,10 +40,14 @@ type Entry struct {
 var mu sync.Mutex
 
 // Load 读取黑名单，仅返回尚未过期的 IP 及其记录时间。
-// 文件不存在时返回空 map；文件损坏时返回错误。
+// 文件不存在时返回空 map（首次运行属正常情况）；文件损坏或无法读取时返回错误，
+// 调用方不得把该错误降级为"空黑名单继续"，否则过滤会静默失效。
 func Load(path string, now time.Time) (map[string]time.Time, error) {
 	entries, err := read(path)
 	if err != nil {
+		if os.IsNotExist(err) {
+			return map[string]time.Time{}, nil
+		}
 		return nil, err
 	}
 
