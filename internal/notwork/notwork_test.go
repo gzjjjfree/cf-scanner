@@ -200,3 +200,71 @@ func TestAddCorruptedFileIsNotOverwritten(t *testing.T) {
 		t.Errorf("corrupted blacklist was modified: %q", data)
 	}
 }
+
+// NormalizeAddress 必须把 IPv6 的不同文本形式（大写/前导零/未压缩）
+// 归一为 net.IP.String() 的标准形式；IPv4-mapped 转为点分十进制；
+// 无法解析的输入 trim 后原样返回。
+func TestNormalizeAddress(t *testing.T) {
+	cases := []struct{ in, want string }{
+		{"2001:0DB8::1", "2001:db8::1"},
+		{"2001:db8::0001", "2001:db8::1"},
+		{"2001:DB8:0:0:0:0:0:1", "2001:db8::1"},
+		{"::ffff:192.0.2.1", "192.0.2.1"},
+		{"  192.0.2.1  ", "192.0.2.1"},
+		{"not-an-ip", "not-an-ip"},
+		{"  ", ""},
+		{"", ""},
+	}
+	for _, tc := range cases {
+		if got := NormalizeAddress(tc.in); got != tc.want {
+			t.Errorf("NormalizeAddress(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
+// 回归保护：Add/Load 两侧都必须规范化地址。同一 IPv6 地址的不同文本
+// 形式只能记录一条（去重），且 Load 返回的键为规范形式，确保与抽样
+// 结果（ip.String() 规范形式）的黑名单过滤能够命中。
+func TestAddLoadNormalizeIPv6Forms(t *testing.T) {
+	path := filepath.Join(t.TempDir(), DefaultPath)
+	now := time.Now()
+
+	// 三个文本形式是同一地址：只应新增 1 条。
+	added, _, total, err := Add(path, []string{"2001:0DB8::1", "2001:db8::1", "2001:DB8:0:0:0:0:0:1"}, now)
+	if err != nil {
+		t.Fatalf("Add failed: %v", err)
+	}
+	if added != 1 || total != 1 {
+		t.Fatalf("Add = (added %d, total %d), want (1, 1): 不同文本形式应视为同一条目", added, total)
+	}
+
+	// 文件中存储的必须是规范形式。
+	entries, err := read(path)
+	if err != nil {
+		t.Fatalf("read back failed: %v", err)
+	}
+	if len(entries) != 1 || entries[0].Address != "2001:db8::1" {
+		t.Fatalf("stored entries = %+v, want one canonical 2001:db8::1", entries)
+	}
+
+	// Load 返回规范形式的键。
+	got, err := Load(path, now)
+	if err != nil {
+		t.Fatalf("Load failed: %v", err)
+	}
+	if _, ok := got["2001:db8::1"]; !ok {
+		t.Fatalf("Load keys = %v, want canonical 2001:db8::1", got)
+	}
+
+	// 手写非规范形式条目：Load 后键必须归一，否则过滤漏判。
+	writeEntries(t, path, []Entry{
+		{Address: "2001:0DB8::5", AddedAt: now},
+	})
+	got, err = Load(path, now)
+	if err != nil {
+		t.Fatalf("Load failed: %v", err)
+	}
+	if _, ok := got["2001:db8::5"]; !ok {
+		t.Fatalf("Load keys = %v, want normalized 2001:db8::5", got)
+	}
+}

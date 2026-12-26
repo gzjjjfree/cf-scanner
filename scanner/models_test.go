@@ -6,6 +6,42 @@ import (
 	"testing"
 )
 
+// TestIsValidURL 校验协议收紧：显式协议仅允许 http/https；
+// 无协议输入自动补 https:// 前缀。host:port 形式与 query 中含 "://"
+// 的输入不得被误判为显式协议。
+func TestIsValidURL(t *testing.T) {
+	valid := []string{
+		"example.com",
+		"example.com/path",
+		"speed.cloudflare.com/__down?bytes=100000000", // 默认 SniDomain 形态
+		"1.2.3.4",
+		"example.com:8443/path",              // host:port 形式，不是显式协议
+		"example.com/redirect?url=https://x", // "://" 出现在 query 中而非开头
+		"https://example.com",
+		"http://example.com:8080/path",
+		"HTTPS://Example.COM", // 协议大小写不敏感
+	}
+	for _, s := range valid {
+		if !IsValidURL(s) {
+			t.Errorf("IsValidURL(%q) = false, want true", s)
+		}
+	}
+
+	invalid := []string{
+		"",
+		"ftp://example.com",
+		"file:///etc/passwd",
+		"wss://example.com/ws",
+		"//example.com/path", // 协议相对 URL 变形（补前缀后 host 为空）
+		"https:///path",      // 空 host
+	}
+	for _, s := range invalid {
+		if IsValidURL(s) {
+			t.Errorf("IsValidURL(%q) = true, want false", s)
+		}
+	}
+}
+
 func TestIsValidWSPath(t *testing.T) {
 	valid := []string{
 		"/ws",
@@ -21,19 +57,19 @@ func TestIsValidWSPath(t *testing.T) {
 	}
 
 	invalid := []string{
-		"",                // 空串
-		"ws",              // 缺少前导 /，拼接后可劫持主机（host@evil.com）
-		"@evil.com",       // 直接劫持目标主机
-		"/ws@evil.com",    // userinfo 注入
-		"/ws?x=1",         // query 注入
-		"/ws#frag",        // fragment 注入
-		"/ws ",            // 尾部空白
-		"/ws\t",           // 制表符
-		"/ws\n",           // 换行（CRLF 注入）
-		"/ws\r",           // 回车
-		"/ws\x00",         // NUL 控制字符
-		"/ws\\x",          // 反斜杠
-		"//evil.com/ws",   // 协议相对 URL 变形
+		"",              // 空串
+		"ws",            // 缺少前导 /，拼接后可劫持主机（host@evil.com）
+		"@evil.com",     // 直接劫持目标主机
+		"/ws@evil.com",  // userinfo 注入
+		"/ws?x=1",       // query 注入
+		"/ws#frag",      // fragment 注入
+		"/ws ",          // 尾部空白
+		"/ws\t",         // 制表符
+		"/ws\n",         // 换行（CRLF 注入）
+		"/ws\r",         // 回车
+		"/ws\x00",       // NUL 控制字符
+		"/ws\\x",        // 反斜杠
+		"//evil.com/ws", // 协议相对 URL 变形
 	}
 	for _, s := range invalid {
 		if IsValidWSPath(s) {
@@ -42,26 +78,26 @@ func TestIsValidWSPath(t *testing.T) {
 	}
 }
 
-func TestCheckClearsInvalidWsconnet(t *testing.T) {
+func TestCheckClearsInvalidWsConnect(t *testing.T) {
 	// 非法路径应被清空并禁用 WS 检测
-	conf := ScanConfig{Wsconnet: "/ws?inject=1"}
+	conf := ScanConfig{WsConnect: "/ws?inject=1"}
 	conf.Check()
-	if conf.Wsconnet != "" {
-		t.Errorf("Check() 后 Wsconnet = %q, want 空串", conf.Wsconnet)
+	if conf.WsConnect != "" {
+		t.Errorf("Check() 后 WsConnect = %q, want 空串", conf.WsConnect)
 	}
 
 	// 合法路径应保留
-	conf = ScanConfig{Wsconnet: "/ws"}
+	conf = ScanConfig{WsConnect: "/ws"}
 	conf.Check()
-	if conf.Wsconnet != "/ws" {
-		t.Errorf("Check() 后 Wsconnet = %q, want %q", conf.Wsconnet, "/ws")
+	if conf.WsConnect != "/ws" {
+		t.Errorf("Check() 后 WsConnect = %q, want %q", conf.WsConnect, "/ws")
 	}
 
 	// 空值不受影响
 	conf = ScanConfig{}
 	conf.Check()
-	if conf.Wsconnet != "" {
-		t.Errorf("Check() 后 Wsconnet = %q, want 空串", conf.Wsconnet)
+	if conf.WsConnect != "" {
+		t.Errorf("Check() 后 WsConnect = %q, want 空串", conf.WsConnect)
 	}
 }
 

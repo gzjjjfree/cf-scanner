@@ -11,14 +11,16 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
+
+	"github.com/gzjjjfree/cf-scanner/internal/types"
 )
 
 // ScanIP 对指定 IP 进行探测
-func ScanIP(ctx context.Context, ip string, domain string, timeout time.Duration, latency int64) FinalResult {
+func ScanIP(ctx context.Context, ip string, domain string, timeout time.Duration, latency int64) types.FinalResult {
 	// 提取纯域名用于 SNI（不含端口；非法域名判为失败，避免 panic）
 	sni, err := extractHost(domain)
 	if err != nil {
-		return FinalResult{IP: ip, isSuccess: false}
+		return types.FinalResult{IP: ip, IsSuccess: false}
 	}
 
 	network := "tcp"
@@ -36,8 +38,8 @@ func ScanIP(ctx context.Context, ip string, domain string, timeout time.Duration
 	// 拨号测试
 	conn, err := dialer.DialContext(ctx, network, net.JoinHostPort(ip, "443"))
 	if err != nil {
-		// 如果失败，返回 IP，但标记 isSuccess 为 false
-		return FinalResult{IP: ip, isSuccess: false}
+		// 如果失败，返回 IP，但标记 IsSuccess 为 false
+		return types.FinalResult{IP: ip, IsSuccess: false}
 	}
 	defer conn.Close()
 
@@ -50,32 +52,29 @@ func ScanIP(ctx context.Context, ip string, domain string, timeout time.Duration
 		ServerName: sni,
 	})
 
-	// TLS 握手没有直接传 ctx 的方法, 在握手前检查一次 ctx
-	select {
-	case <-ctx.Done():
-		return FinalResult{IP: ip, isSuccess: false}
-	default:
+	// HandshakeContext 随 ctx 取消立即返回（Esc/Ctrl+C 后不再占住 worker
+	// 直到 deadline），超时仍由派生 ctx 兜底（与旧 SetDeadline(timeout) 等价）。
+	handshakeCtx, cancelHandshake := context.WithTimeout(ctx, timeout)
+	defer cancelHandshake()
+	if err := tlsConn.HandshakeContext(handshakeCtx); err != nil {
+		return types.FinalResult{IP: ip, IsSuccess: false}
 	}
 
-	tlsConn.SetDeadline(time.Now().Add(timeout))
-	err = tlsConn.Handshake()
-	if err != nil {
-		return FinalResult{IP: ip, isSuccess: false}
-	}
-
-	// 计算延迟
+	// 计算延迟。RawLatency 存微秒：毫秒截断会把亚毫秒差异抹成同值，
+	// 丢失排序粒度；显示仍用 ms（保留一位小数）。
 	duration := time.Since(start)
+	latencyUs := duration.Microseconds()
 
-	// 延迟超过 latency 不返回
-	if duration.Milliseconds() > latency {
-		return FinalResult{IP: ip, isSuccess: false}
+	// 延迟超过 latency 不返回（latency 单位为 ms，换算成 µs 比较）
+	if latencyUs > latency*1000 {
+		return types.FinalResult{IP: ip, IsSuccess: false}
 	}
 
-	return FinalResult{
+	return types.FinalResult{
 		IP:         ip,
-		Latency:    fmt.Sprintf("%dms", duration.Milliseconds()),
-		RawLatency: duration.Milliseconds(), // 存入纯数字
-		isSuccess:  true,
+		Latency:    fmt.Sprintf("%.1fms", float64(latencyUs)/1000),
+		RawLatency: latencyUs, // 存入纯数字（微秒）
+		IsSuccess:  true,
 	}
 }
 
@@ -85,7 +84,7 @@ type SpeedResult struct {
 	Speed float64 // 单位: MB/s
 }
 
-// ErrFirstByteTimeout 看门狗因 2s 内未收到首字节而取消测速时返回的哨兵错误。
+// ErrFirstByteTimeout 看门狗因 firstByteTimeout 内未收到首字节而取消测速时返回的哨兵错误。
 // RunDeepTest 识别后应静默跳过，避免与看门狗已打印的“首字节超时，跳过”重复/矛盾。
 var ErrFirstByteTimeout = errors.New("首字节超时，跳过")
 
@@ -93,13 +92,33 @@ var ErrFirstByteTimeout = errors.New("首字节超时，跳过")
 // 下载满这么多字节即可计算速度并提前结束，不必等满整个超时窗口。
 const deepTestSampleBytes = 10 * 1024 * 1024 // 10MB
 
+// firstByteTimeout 测速看门狗等待首字节的最长时间：
+// 超时未收到首字节则取消本次测速。
+const firstByteTimeout = 2 * time.Second
+
+// speedDialTimeout 计算测速的 TCP 拨号超时：随测速总时长缩放（取一半），
+// 并限制最低 1s。固定 5s 会与 SpeedTimeout 配置冲突：配置较小时拨号会
+// 拖慢整体超时，配置较大时又过早放弃连接。
+func speedDialTimeout(timeout time.Duration) time.Duration {
+	dialTimeout := timeout / 2
+	if dialTimeout < time.Second {
+		dialTimeout = time.Second
+	}
+	return dialTimeout
+}
+
 // TestSpeed 对指定 IP 进行下载测速
-func TestSpeed(parentCtx context.Context, ip string, domain string, timeout time.Duration, l Logger) (float64, error) {
+func TestSpeed(parentCtx context.Context, ip string, domain string, timeout time.Duration, l types.Logger) (float64, error) {
 	// 修正 domain 参数，统一为 https URL（去掉端口）与纯主机名
 	u, hostDomain, err := parseHostURL(domain)
 	if err != nil {
 		return 0, fmt.Errorf("无效的域名 %q: %w", domain, err)
 	}
+
+	// 拨号超时随测速总时长缩放（取一半），不能固定 5s：
+	// 配置较小时拨号会拖慢整体超时，配置较大时又过早放弃连接。
+	// 这里只约束 TCP 拨号，TLS 握手与首字节仍由请求 ctx 兜底。
+	dialTimeout := speedDialTimeout(timeout)
 
 	// 创建一个自定义的传输层
 	transport := &http.Transport{
@@ -111,10 +130,13 @@ func TestSpeed(parentCtx context.Context, ip string, domain string, timeout time
 		},
 		// 核心逻辑：强制将所有连接指向指定的测速 IP
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			dialer := &net.Dialer{Timeout: 5 * time.Second}
+			dialer := &net.Dialer{Timeout: dialTimeout}
 			return dialer.DialContext(ctx, network, net.JoinHostPort(ip, "443"))
 		},
 		ForceAttemptHTTP2: false, // 不强制启用 HTTP/2，测速保持 HTTP/1.1 行为
+		// 禁用自动解压：若服务器返回 gzip 等压缩内容，resp.Body.Read 读到的是
+		// 解压后的字节，速度会基于解压流量而非线路流量计算，导致高估真实带宽
+		DisableCompression: true,
 	}
 
 	// 测速返回前关闭空闲连接，防止文件描述符泄漏
@@ -151,23 +173,38 @@ func TestSpeed(parentCtx context.Context, ip string, domain string, timeout time
 
 	defer resp.Body.Close()
 
+	// 检查 HTTP 状态码：非 2xx（如 403/404/502 错误页）的响应体不能计入测速，
+	// 否则较大的错误页会把不可用 IP 的测速结果虚增到阈值之上
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return 0, fmt.Errorf("测速请求返回非 2xx 状态码: %d %s", resp.StatusCode, resp.Status)
+	}
+
 	// 设置一个标记，用于判断是否已经成功接收到首字节
 	firstByteReceived := make(chan struct{})
 	firstByteClosed := false
 
-	// 看门狗是否已因 2s 未收到首字节而取消测速
+	// 看门狗是否已因首字节超时（firstByteTimeout）而取消测速
 	var watchdogFired atomic.Bool
 
 	// 启动定时器监控首字节
 	go func() {
+		timer := time.NewTimer(firstByteTimeout)
+		defer timer.Stop()
 		select {
 		case <-firstByteReceived:
 			// 正常接收到首字节，协程安全退出
 			return
 		case <-ctx.Done(): // 关键：如果用户按了停止，立即退出监控
 			return
-		case <-time.After(2 * time.Second):
-			// 2秒内未收到首字节：取消上下文，让主循环通过 ctx.Done() 分支退出，
+		case <-timer.C:
+			// 二次确认：首字节可能恰在超时边界到达，select 随机性可能误判，
+			// 触发前非阻塞复查 firstByteReceived 是否已关闭，已关闭则安全退出
+			select {
+			case <-firstByteReceived:
+				return
+			default:
+			}
+			// 超时未收到首字节：取消上下文，让主循环通过 ctx.Done() 分支退出，
 			// 避免直接 Close Body 与主循环的 Read 竞态（导致“use of closed network connection”）
 			l.WriteLog(fmt.Sprintf("\n[IP: %s] 首字节超时，跳过\n", ip))
 			watchdogFired.Store(true)
@@ -197,7 +234,9 @@ func TestSpeed(parentCtx context.Context, ip string, domain string, timeout time
 		default:
 		}
 		n, readErr := resp.Body.Read(buffer)
-		if firstByte {
+		// Read 允许返回 (0, nil)（io.Reader 契约），此时尚未收到任何字节，
+		// 不能清除 firstByte，否则后续字节不再设置 downloadStart，导致误报"测速数据不足"
+		if firstByte && (n > 0 || readErr != nil) {
 			if !firstByteClosed {
 				close(firstByteReceived) // 核心：通知上面的协程，我们拿到数据了！
 				firstByteClosed = true

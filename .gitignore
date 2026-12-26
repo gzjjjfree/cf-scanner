@@ -15,15 +15,11 @@
 *.test
 *.out
 
-# ---------- 构建产物：Wails / 前端 ----------
-# Wails 构建输出目录
-wails/build/bin/
+# ---------- 构建产物 ----------
 # CI 发布构建输出目录 (release-all.yml)
 release/
-# 注意: wails/frontend/dist 被 go:embed 引用, 必须保留在仓库中, 切勿忽略
-# 其余位置新产生的 dist/out 产物默认忽略
+# 新产生的 dist/out 产物默认忽略
 dist/
-!wails/frontend/dist/
 out/
 
 # ---------- 依赖目录 ----------
@@ -36,6 +32,9 @@ result.json
 result.csv
 okresult*
 notwork.json
+# CheckWSConnections 的可用 IP 结果（从 okPath 派生：okPath + ".verified"）
+*.verified
+# WS 检测的历史运行产物（命名不含 .verified 后缀的变体）
 ws_verified_results.json
 *.log
 logs/

@@ -4,10 +4,11 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"math/big"
-	"math/rand"
+	"math/rand/v2"
 	"net"
 	"os"
 	"path/filepath"
@@ -15,68 +16,53 @@ import (
 	"time"
 
 	"github.com/gzjjjfree/cf-scanner/internal/notwork"
-	"github.com/schollz/progressbar/v3"
+	"github.com/gzjjjfree/cf-scanner/internal/types"
 )
 
-type IPItem struct {
-	Address string `json:"address"`
+// ipListDownloader 下载 Cloudflare IP 列表；expectedSHA256 为空表示不校验，
+// 非空时必须在目标文件落盘前校验 SHA-256（不匹配则丢弃临时文件并返回错误）。
+type ipListDownloader func(ctx context.Context, url, filename, expectedSHA256 string, l types.Logger) error
+
+// Cloudflare 官方 IP 列表下载地址：ipFile 不存在时自动下载兜底使用。
+// IPv4 与 IPv6 列表分别对应 ips-v4 / ips-v6。
+const (
+	IPv4ListURL = "https://www.cloudflare.com/ips-v4"
+	IPv6ListURL = "https://www.cloudflare.com/ips-v6"
+)
+
+// downloadIPListFile 允许测试替换实际的下载实现。
+// 默认实现委托给 downloadToFile，按 expectedSHA256 校验后才原子替换目标文件。
+var downloadIPListFile ipListDownloader = func(ctx context.Context, url, filename, expectedSHA256 string, l types.Logger) error {
+	if expectedSHA256 == "" {
+		return DownloadFile(ctx, url, filename, l)
+	}
+	return downloadToFile(ctx, url, filename, expectedSHA256, 0644, l)
 }
 
-// Logger 定义了需要的日志能力
-// 只要任何类型实现了这个 WriteLog 方法，就可以传参过来使用 WriteLog 方法
-type Logger interface {
-	WriteLog(string)
-	GetTheme() progressbar.Theme
+// ParseIP 读取 IPv4 地址列表文件（每行 CIDR/单 IP，或 JSON 格式）；
+// 文件不存在时自动下载 Cloudflare 官方 IPv4 列表（IPv4ListURL）到该路径后重新读取。
+// error 非 nil 表示读取/下载/黑名单等基础性失败（原因已通过 logger 输出），
+// 此时返回 nil/0；error 为 nil 且返回 0 个 IP 表示文件本身没有可扫描条目
+// （为空/条目全部无效/全部被黑名单过滤），调用方可据此区分两类消息。
+func ParseIP(ctx context.Context, ipFile string, testCount int, expectedSHA256 string, l types.Logger) ([][]string, int, error) {
+	return parseIP(ctx, ipFile, testCount, expectedSHA256, IPv4ListURL, l)
 }
 
-type UtilsLogger struct {
-	Theme progressbar.Theme
-	Ctx   context.Context
+// ParseIP6 读取 IPv6 地址列表文件；文件不存在时自动下载 Cloudflare
+// 官方 IPv6 列表（IPv6ListURL）到该路径后重新读取。
+// 条目支持 IPv6 CIDR、单个 IPv6 地址及 JSON 格式，语义与 ParseIP 一致。
+func ParseIP6(ctx context.Context, ipFile string, testCount int, expectedSHA256 string, l types.Logger) ([][]string, int, error) {
+	return parseIP(ctx, ipFile, testCount, expectedSHA256, IPv6ListURL, l)
 }
 
-// 让 WebLogger 实现 WriteLog 方法
-func (w UtilsLogger) WriteLog(msg string) {
-	fmt.Println(msg)
-}
-
-func (w UtilsLogger) GetTheme() progressbar.Theme {
-	return w.Theme
-}
-
-var BridgeLogger = UtilsLogger{
-	Theme: progressbar.Theme{
-		Saucer:        "=",
-		SaucerHead:    ">",
-		SaucerPadding: " ",
-		BarStart:      "[",
-		BarEnd:        "]",
-	},
-}
-
-type writerWrapper struct {
-	l Logger
-}
-
-func (w writerWrapper) Write(p []byte) (n int, err error) {
-	// 将进度条发送过来的 []byte 转换为 string，并调用你的接口方法
-	msg := string(p)
-
-	w.l.WriteLog(msg)
-
-	return len(p), nil
-}
-
-// downloadIPList 允许测试替换实际的下载实现。
-var downloadIPListFile = DownloadFile
-
-func ParseIP(ctx context.Context, ipFile string, testCount int, l Logger) ([][]string, int) {
+func parseIP(ctx context.Context, ipFile string, testCount int, expectedSHA256, downloadURL string, l types.Logger) ([][]string, int, error) {
 	// --- 新增：读取黑名单 ---
 	// 黑名单读取失败时必须中止：若退化为空黑名单继续扫描，
 	// 用户会以为过滤生效，实际已标记失效的 IP 全部被重新扫描。
-	blacklist, err := readBlacklist("notwork.json")
+	blacklist, err := readBlacklist(notwork.DefaultPath)
 	if err != nil {
-		l.WriteLog(fmt.Sprintf("读取黑名单 notwork.json 失败: %v\n黑名单文件损坏或无法读取，过滤功能无法生效，扫描已终止。\n请修复或删除 notwork.json 后重试。\n", err))
-		return nil, 0
+		l.WriteLog(fmt.Sprintf("读取黑名单 %s 失败: %v\n黑名单文件损坏或无法读取，过滤功能无法生效，扫描已终止。\n请修复或删除 %s 后重试。\n", notwork.DefaultPath, err, notwork.DefaultPath))
+		return nil, 0, fmt.Errorf("读取黑名单失败: %w", err)
 	}
 
 	// 读取并解析 IP 段文件
@@ -85,25 +71,35 @@ func ParseIP(ctx context.Context, ipFile string, testCount int, l Logger) ([][]s
 		if !os.IsNotExist(err) {
 			// 文件存在但无法读取（权限、路径不是文件等），不要覆盖用户的数据
 			l.WriteLog(fmt.Sprintf("无法读取 IP 文件 %s: %v\n请检查文件路径、权限及文件格式\n", ipFile, err))
-			return nil, 0
+			return nil, 0, fmt.Errorf("无法读取 IP 文件 %s: %w", ipFile, err)
 		}
 
 		l.WriteLog(fmt.Sprintf("读取 IP 文件出错, 正下载 IP 文件重新读取......！\n目标路径: %s\n", ipFile))
 		if dir := filepath.Dir(ipFile); dir != "." {
 			if merr := os.MkdirAll(dir, 0o755); merr != nil {
 				l.WriteLog(fmt.Sprintf("无法创建 IP 文件所在目录 %s: %v\n", dir, merr))
-				return nil, 0
+				return nil, 0, fmt.Errorf("无法创建 IP 文件所在目录 %s: %w", dir, merr)
 			}
 		}
-		derr := downloadIPListFile(ctx, "https://www.cloudflare.com/ips-v4", ipFile, l)
+		wantDigest, normErr := normalizeSHA256(expectedSHA256)
+		if normErr != nil {
+			l.WriteLog(fmt.Sprintf("IP 列表校验和配置无效：%v\n请提供 64 位十六进制 SHA256（可带 sha256: 前缀），扫描已终止。\n", normErr))
+			return nil, 0, fmt.Errorf("IP 列表校验和配置无效: %w", normErr)
+		}
+		derr := downloadIPListFile(ctx, downloadURL, ipFile, wantDigest, l)
 		if derr != nil {
-			l.WriteLog(fmt.Sprintf("无法下载 IP 文件: %v\n请多尝试几次或自行下载: https://www.cloudflare.com/ips-v4\n目标路径: %s", derr, ipFile))
-			return nil, 0
+			// 用哨兵错误判定校验失败分支，不依赖 download.go 的错误文案字面量
+			if wantDigest != "" && errors.Is(derr, ErrChecksumMismatch) {
+				l.WriteLog(fmt.Sprintf("IP 文件 SHA256 校验失败，已丢弃新下载且未写入 %s：%v\n请确认 --ip-list-sha256 是否正确；如 Cloudflare 已更新列表，请先自行下载并确认内容后再设置新的摘要\n", ipFile, derr))
+			} else {
+				l.WriteLog(fmt.Sprintf("无法下载 IP 文件: %v\n请多尝试几次或自行下载: %s\n目标路径: %s", derr, downloadURL, ipFile))
+			}
+			return nil, 0, fmt.Errorf("无法下载 IP 文件: %w", derr)
 		}
 		cidrList, isJSONInput, err = ReadLines(ipFile)
 		if err != nil {
 			l.WriteLog(fmt.Sprintf("无法读取 IP 文件 %s: %v\n请检查文件路径及文件格式\n", ipFile, err))
-			return nil, 0
+			return nil, 0, fmt.Errorf("无法读取 IP 文件 %s: %w", ipFile, err)
 		}
 	}
 
@@ -118,23 +114,32 @@ func ParseIP(ctx context.Context, ipFile string, testCount int, l Logger) ([][]s
 
 	logMsg := fmt.Sprintf("解析完成，总计 %d 个 IP，开始随机抽样扫描...\n", actualTaskCount)
 	l.WriteLog(logMsg)
-	return ipGroups, actualTaskCount
+	return ipGroups, actualTaskCount, nil
 }
+
+// defaultSampleCount 是 buildIPGroups 在 testCount 无效（≤0，直接调用兼容分支）
+// 时回退的默认抽样数，与 ScanConfig.Check() 的 TestNum 默认值一致。
+const defaultSampleCount = 500
 
 // buildIPGroups 逐条解析 CIDR/IP 并按需取样。
 // 格式错误的条目会记录日志并收集到 invalidEntries 中，确保不会被静默跳过。
 // 大段不再全量展开：先把条目解析为可用 IP 区间（parseIPSpan，O(1)），
 // 区间超过抽样目标时直接在数值区间上按随机步长抽样（sampleRange，O(testCount) 内存），
 // 避免 /8 这类大段物化上千万个 IP 字符串（数百 MB 内存 + 长时间 GC 停顿）。
-func buildIPGroups(cidrList []string, isJSONInput bool, testCount int, blacklist map[string]struct{}, l Logger) ([][]string, int, []string) {
+func buildIPGroups(cidrList []string, isJSONInput bool, testCount int, blacklist map[string]struct{}, l types.Logger) ([][]string, int, []string) {
 	var ipGroups [][]string
 	var invalidEntries []string
 
-	// testCount <= 0 沿用旧 pickSamples 的"全量测试"语义：此时必须物化区间内全部 IP。
-	// CLI 与 Wails 入口均经 ScanConfig.Check() 保证 testCount ∈ [2, 5000]，该分支仅为兼容直接调用。
+	// testCount <= 0（直接调用兼容分支；CLI 入口经 ScanConfig.Check() 保证
+	// testCount ∈ [2, 5000]）：不再全量物化——大段（如 /8）会物化上千万个
+	// IP 导致 OOM。统一回退默认抽样数并记录告警，语义从"全量测试"改为
+	// "默认抽样"，对直接调用方是安全兜底而非静默行为变化。
 	target := uint64(testCount)
+	sampleTarget := testCount
 	if testCount <= 0 {
-		target = math.MaxUint64
+		target = uint64(defaultSampleCount)
+		sampleTarget = defaultSampleCount
+		l.WriteLog(fmt.Sprintf("抽样数 %d 无效，已按默认值 %d 抽样（大段不再全量物化，避免内存溢出）\n", testCount, defaultSampleCount))
 	}
 
 	for i, cidr := range cidrList {
@@ -153,7 +158,7 @@ func buildIPGroups(cidrList []string, isJSONInput bool, testCount int, blacklist
 			group = filterBlacklist(expandSpan(span), blacklist)
 		} else {
 			// 大段：直接在数值区间上随机抽样，不物化整个网段
-			group = sampleRange(span, testCount, blacklist)
+			group = sampleRange(span, sampleTarget, blacklist)
 		}
 
 		// 如果该段过滤后没有剩余 IP，直接跳过
@@ -214,16 +219,19 @@ func ReadLines(path string) ([]string, bool, error) {
 	var ips []string
 
 	// --- 逻辑判断：如果是 JSON 格式 ---
-	if strings.HasPrefix(trimmed, "[") {
-		var items []IPItem
-		if err := json.Unmarshal(content, &items); err == nil {
-			for _, item := range items {
-				if item.Address != "" {
-					ips = append(ips, item.Address)
-				}
-			}
-			return ips, isJSON, nil
+	// 以 [ 开头但反序列化失败时必须返回明确错误，绝不能静默降级为逐行文本解析：
+	// 否则 JSON 的每一行都会被当作"IP"条目，产生大量"格式无效"报错，令用户困惑。
+	if isJSON {
+		var items []types.IPAddr
+		if err := json.Unmarshal(content, &items); err != nil {
+			return nil, false, fmt.Errorf("文件以 \"[\" 开头，疑似 JSON 格式，但解析失败: %v（请检查文件内容是否为合法的 JSON 数组）", err)
 		}
+		for _, item := range items {
+			if item.Address != "" {
+				ips = append(ips, item.Address)
+			}
+		}
+		return ips, isJSON, nil
 	}
 
 	// --- 逻辑判断：如果是普通文本格式 ---
@@ -258,9 +266,12 @@ type ipSpan struct {
 }
 
 // parseIPSpan 将单个条目解析为可用 IP 区间，不展开整个网段。
-// 语义与旧 ParseCIDR 一致：网段地址数 > 2 时剔除网络地址与广播地址；
-// 单个 IP 返回自身。大段（如 /8）因此可以 O(1) 处理，
-// 而不必物化上千万个 IP 字符串。
+// 网段地址数 > 2 时剔除网络地址与广播地址（与旧 ParseCIDR 的
+// ips[1:len-1] 一致）；单个 IP 返回自身。大段（如 /8）因此可以
+// O(1) 处理，而不必物化上千万个 IP 字符串。
+// 注意 /31（恰 2 个地址）是例外：旧 ParseCIDR 的 ips[1:len-1] 会返回
+// 空列表，本实现保留两端地址（点对点链路两端均可用）；对 Cloudflare
+// 场景无实际影响，但语义与旧实现不完全一致，特此说明。
 func parseIPSpan(cidr string) (ipSpan, error) {
 	if !strings.Contains(cidr, "/") {
 		ip := net.ParseIP(cidr)
@@ -288,7 +299,8 @@ func parseIPSpan(cidr string) (ipSpan, error) {
 
 	blockCount := ipCount(network, last)
 	if blockCount > 2 {
-		// 剔除网络地址与广播地址，与旧 ParseCIDR 的 ips[1:len-1] 一致
+		// 剔除网络地址与广播地址（与旧 ParseCIDR 的 ips[1:len-1] 一致；
+		// /31 恰 2 个地址不进此分支，保留两端，见函数注释）
 		first, _ := addIPOffset(network, 1)
 		usableLast, _ := addIPOffset(network, blockCount-2)
 		return ipSpan{first: first, last: usableLast, count: blockCount - 2}, nil

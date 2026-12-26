@@ -2,51 +2,40 @@ package scanner
 
 import (
 	"context"
-	"crypto/tls"
 	"errors"
 	"fmt"
-	"net"
 	"sort"
 	"sync"
 	"sync/atomic"
 	"time"
 
-	"github.com/gorilla/websocket"
+	"github.com/gzjjjfree/cf-scanner/internal/logwriter"
+	"github.com/gzjjjfree/cf-scanner/internal/types"
 	"github.com/schollz/progressbar/v3"
 )
 
-type writerWrapper struct {
-	l Logger
-}
-
-func (w writerWrapper) Write(p []byte) (n int, err error) {
-	// 将进度条发送过来的 []byte 转换为 string，并调用你的接口方法
-	msg := string(p)
-
-	w.l.WriteLog(msg)
-
-	return len(p), nil
-}
-
-// RunScanPool 启动并发扫描
-func RunScanPool(ctx context.Context, ipGroups [][]string, workerCount int, domain string, latency int64, total int, l Logger) []FinalResult {
+// RunScanPool 启动并发扫描。conf 为启动阶段构建好的只读配置（按值传入），
+// 运行期不再修改，无需锁保护。worker 数/目标域名/延迟阈值直接取自
+// conf.NThreads/conf.SniDomain/conf.MaxLatency，不再重复传参（避免两个真相来源漂移）；
+// total 为待扫描 IP 总数，由调用方统计（仅用于进度条）。
+func RunScanPool(ctx context.Context, conf ScanConfig, ipGroups [][]string, total int, l types.Logger) []types.FinalResult {
 	jobs := make(chan string, 200)
-	resultsChan := make(chan FinalResult, 200)
+	resultsChan := make(chan types.FinalResult, 200)
 	var wg sync.WaitGroup
 
 	var bar *progressbar.ProgressBar
 
-	// 扫描超时（秒），可通过 Conf.ScanTimeout 配置，兜底 2s
-	scanTimeout := time.Duration(Conf.ScanTimeout) * time.Second
+	// 扫描超时（秒），来自 conf.ScanTimeout，兜底 2s。
+	scanTimeout := time.Duration(conf.ScanTimeout) * time.Second
 	if scanTimeout <= 0 {
 		scanTimeout = 2 * time.Second
 	}
 
 	// 定义一个适配器，把 logger 包装成 io.Writer
-	loggerAdapter := writerWrapper{l: l}
+	loggerAdapter := logwriter.New(l)
 
 	// 初始化进度条（节流渲染：Add 频率与扫描吞吐耦合，每次渲染都会经
-	// writerWrapper → WriteLog → fmt.Print/EventsEmit，高并发下必须限流）
+	// logwriter.Writer → WriteLog → fmt.Print/EventsEmit，高并发下必须限流）
 	bar = progressbar.NewOptions(total,
 		progressbar.OptionSetWriter(loggerAdapter),
 		progressbar.OptionSetDescription("    正在扫描 IP"),
@@ -58,8 +47,8 @@ func RunScanPool(ctx context.Context, ipGroups [][]string, workerCount int, doma
 	)
 
 	defer bar.Close()
-	// 启动工人
-	for range workerCount {
+	// 启动工人（worker 数取自 conf.NThreads，与 flag 单一来源）
+	for range conf.NThreads {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -71,15 +60,15 @@ func RunScanPool(ctx context.Context, ipGroups [][]string, workerCount int, doma
 					if !ok {
 						return
 					}
-					// 执行扫描
-					res := ScanIP(ctx, ip, domain, scanTimeout, latency)
+					// 执行扫描（目标域名/延迟阈值取自 conf，与 flag 单一来源）
+					res := ScanIP(ctx, ip, conf.SniDomain, scanTimeout, conf.MaxLatency)
 
 					// 再次检查，防止在 ScanIP 完成期间 ctx 被取消
 					if ctx.Err() != nil {
 						return
 					}
 
-					if res.isSuccess {
+					if res.IsSuccess {
 						resultsChan <- res
 					}
 					bar.Add(1)
@@ -105,9 +94,9 @@ func RunScanPool(ctx context.Context, ipGroups [][]string, workerCount int, doma
 
 	// 收集结果：后台 goroutine 独立填充 finalResults，
 	// 通过 channel 返回结果，避免共享变量竞态
-	resultsCh := make(chan []FinalResult, 1)
+	resultsCh := make(chan []types.FinalResult, 1)
 	go func() {
-		var finalResults []FinalResult
+		var finalResults []types.FinalResult
 		for r := range resultsChan {
 			finalResults = append(finalResults, r)
 		}
@@ -115,8 +104,16 @@ func RunScanPool(ctx context.Context, ipGroups [][]string, workerCount int, doma
 	}()
 
 	wg.Wait()
-	// 停止旋转图标
-	//fmt.Print("\r") // 结束后清除掉那个图标
+
+	// 中断路径（Esc/信号取消 ctx）：投放与 worker 提前退出，未处理的任务
+	// 不会执行 bar.Add(1)，进度条停留在残缺状态，容易被误读为"卡住"而非
+	// "已停止"。补齐剩余计数，让最终渲染显示满进度，与停止语义一致。
+	if ctx.Err() != nil {
+		if remaining := int64(total) - bar.State().CurrentNum; remaining > 0 {
+			bar.Add(int(remaining))
+		}
+	}
+
 	close(resultsChan)
 	finalResults := <-resultsCh // 等待结果切片填充完毕
 
@@ -136,14 +133,17 @@ const deepTestWorkers = 10
 // 只测延迟最优的前 outCount*factor 个，就足够优选出 outCount 个高质量 IP。
 const deepTestLimitFactor = 3
 
-// 启动测速（并发版）：worker 池并行测速，凑满 outCount 个合格 IP 即提前退出
-func RunDeepTest(ctx context.Context, outCount int, domain string, minSpeed float64, finalResults []FinalResult, l Logger) []FinalResult {
+// 启动测速（并发版）：worker 池并行测速，凑满 outCount 个合格 IP 即提前退出。
+// conf 为启动阶段构建好的只读配置（按值传入），worker 并发运行期间不会被修改。
+// 目标域名/最低速率直接取自 conf.SniDomain/conf.MinSpeed，不再重复传参；
+// outCount 为调用方期望保留的结果数量（--out-num），保留为显式参数。
+func RunDeepTest(ctx context.Context, conf ScanConfig, outCount int, finalResults []types.FinalResult, l types.Logger) []types.FinalResult {
 	if len(finalResults) == 0 {
 		return nil
 	}
 
-	var finalSorted []FinalResult
-	var invalidIPs []IPAddr
+	var finalSorted []types.FinalResult
+	var invalidIPs []types.IPAddr
 	var mu sync.Mutex
 
 	// 只测延迟最优的前 outCount*factor 个 IP，避免串行测完所有通过第一阶段的 IP
@@ -153,14 +153,14 @@ func RunDeepTest(ctx context.Context, outCount int, domain string, minSpeed floa
 	testCtx, cancelTest := context.WithCancel(ctx)
 	defer cancelTest()
 
-	// 测速超时（秒），可通过 Conf.SpeedTimeout 配置，兜底 5s
-	speedTimeout := time.Duration(Conf.SpeedTimeout) * time.Second
+	// 测速超时（秒），来自 conf.SpeedTimeout，兜底 5s
+	speedTimeout := time.Duration(conf.SpeedTimeout) * time.Second
 	if speedTimeout <= 0 {
 		speedTimeout = 5 * time.Second
 	}
 
 	// 共享进度条：显示已测完的 IP 数量（节流渲染，避免高并发下刷屏/闪烁）
-	loggerAdapter := writerWrapper{l: l}
+	loggerAdapter := logwriter.New(l)
 	bar := progressbar.NewOptions(limit,
 		progressbar.OptionSetWriter(loggerAdapter),
 		progressbar.OptionSetDescription("    正在深度测速"),
@@ -172,7 +172,7 @@ func RunDeepTest(ctx context.Context, outCount int, domain string, minSpeed floa
 	)
 	defer bar.Close()
 
-	jobs := make(chan FinalResult)
+	jobs := make(chan types.FinalResult)
 	var wg sync.WaitGroup
 	var passed int32 // 已凑齐的合格 IP 数
 
@@ -189,19 +189,18 @@ func RunDeepTest(ctx context.Context, outCount int, domain string, minSpeed floa
 				}
 				bestIP := res.IP
 
-				if Conf.Wsconnet != "" {
-					if !Conf.checkWSAvailability(bestIP, domain) {
-						l.WriteLog(fmt.Sprintf("⚠️ [%s] WS 连接被封锁，跳过测速\n", bestIP))
-						mu.Lock()
-						invalidIPs = append(invalidIPs, IPAddr{Address: bestIP}) // 记录失败者
-						mu.Unlock()
-						bar.Add(1)
-						continue
-					}
-				}
-
-				speed, err := TestSpeed(testCtx, bestIP, domain, speedTimeout, l)
+				// WS 检查与测速并发执行：避免两者耗时相加。
+				// WS 失败时 helper 会取消测速并返回 wsBlocked。
+				speed, err, wsBlocked := conf.runSpeedWithWSCheck(testCtx, bestIP, conf.SniDomain, speedTimeout, l)
 				bar.Add(1)
+
+				if wsBlocked {
+					l.WriteLog(fmt.Sprintf("⚠️ [%s] WS 连接被封锁，跳过测速\n", bestIP))
+					mu.Lock()
+					invalidIPs = append(invalidIPs, types.IPAddr{Address: bestIP}) // 记录失败者
+					mu.Unlock()
+					continue
+				}
 
 				if err != nil {
 					if testCtx.Err() != nil {
@@ -213,7 +212,7 @@ func RunDeepTest(ctx context.Context, outCount int, domain string, minSpeed floa
 					}
 					l.WriteLog(fmt.Sprintf("下载测速异常: %v [%s]\n", err, bestIP))
 					continue
-				} else if speed < minSpeed {
+				} else if speed < conf.MinSpeed {
 					l.WriteLog(fmt.Sprintf("速率过低: [%s] 速度: %.2f MB/s\n", bestIP, speed))
 					continue
 				} else {
@@ -221,7 +220,7 @@ func RunDeepTest(ctx context.Context, outCount int, domain string, minSpeed floa
 				}
 
 				mu.Lock()
-				finalSorted = append(finalSorted, FinalResult{
+				finalSorted = append(finalSorted, types.FinalResult{
 					IP:          bestIP,
 					DownloadMBs: speed,       // 对应结构体中的 DownloadMBs 字段
 					Latency:     res.Latency, // 把第一轮测得的延迟也带过来，方便存入 CSV
@@ -255,10 +254,19 @@ func RunDeepTest(ctx context.Context, outCount int, domain string, minSpeed floa
 
 	wg.Wait()
 
+	// 用户中断路径：未处理的任务不会执行 bar.Add(1)，补齐剩余计数，
+	// 避免残缺进度条被误读为"卡住"。凑满 outCount 的正常提前退出
+	// （testCtx 取消、ctx 未取消）不补齐——剩余候选并未测速，结果另行输出。
+	if ctx.Err() != nil {
+		if remaining := int64(limit) - bar.State().CurrentNum; remaining > 0 {
+			bar.Add(int(remaining))
+		}
+	}
+
 	if ctx.Err() != nil {
 		l.WriteLog("🛑 深度测速已手动停止")
 	} else {
-		Conf.SaveNotWork(invalidIPs)
+		SaveNotWork(invalidIPs, l)
 	}
 
 	// 按速度再次排序
@@ -272,47 +280,4 @@ func RunDeepTest(ctx context.Context, outCount int, domain string, minSpeed floa
 	}
 
 	return finalSorted
-}
-
-// 模拟检测逻辑
-func (c *ScanConfig) checkWSAvailability(ip string, host string) bool {
-	// 防御性校验：Wsconnet 会被直接拼接进 wss:// URL，
-	// 必须确保其为安全纯路径，防止注入 query/fragment/userinfo 改变请求语义或劫持目标主机
-	if c.Wsconnet != "" && !IsValidWSPath(c.Wsconnet) {
-		fmt.Printf("WS 路径非法，拒绝发起连接: %q\n", c.Wsconnet)
-		return false
-	}
-
-	// 提取不含端口的主机名用于 TLS SNI；连接固定 443，WS URL 也用该主机名
-	hostName, err := extractHost(host)
-	if err != nil {
-		fmt.Printf("解析 Host 失败: %v\n", err)
-		return false
-	}
-
-	// 统一校验策略：直连测速 IP 但 SNI 设为目标域名，证书校验正常进行，
-	// 与 ScanIP/TestSpeed 保持一致（均不跳过证书校验，避免 MITM）。
-	dialer := websocket.Dialer{
-		TLSClientConfig: &tls.Config{ServerName: hostName},
-		NetDial: func(network, addr string) (net.Conn, error) {
-			return net.DialTimeout(network, ip+":443", 3*time.Second)
-		},
-	}
-
-	// 尝试建立连接：接收 conn 和 resp
-	conn, resp, err := dialer.Dial("wss://"+hostName+c.Wsconnet, nil)
-	if err != nil {
-		// 1. 当 err != nil 且有 HTTP 响应（如 403/502 等）时，必须关闭 Body 释放连接资源
-		if resp != nil && resp.Body != nil {
-			resp.Body.Close()
-		}
-		if conn != nil {
-			conn.Close()
-		}
-		return false
-	}
-
-	// 2. 当连接成功（err == nil）时，因为这只是检测，必须立即关闭 conn，防止连接泄漏！
-	conn.Close()
-	return true
 }

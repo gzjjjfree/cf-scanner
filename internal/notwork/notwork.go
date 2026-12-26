@@ -9,6 +9,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"sort"
@@ -39,6 +40,22 @@ type Entry struct {
 // 实际文件写入使用临时文件 + 原子 rename，确保读者总是看到完整的旧内容或新内容。
 var mu sync.Mutex
 
+// NormalizeAddress 规范化 IP 地址的文本表示：可解析的地址统一为
+// net.IP.String() 的标准形式（IPv6 压缩/大小写/前导零归一，IPv4-mapped
+// 形式转为点分十进制），无法解析的输入 trim 后原样返回。
+//
+// 黑名单的读写两侧（Load/Add）都必须经它规范化：IPv6 同一地址存在多种
+// 合法文本形式（如 "2001:0DB8::1" 与 "2001:db8::1"），若不归一，
+// 去重会失效（同一地址重复记录）且过滤会漏判（抽样结果与黑名单
+// 文本形式不一致时无法命中）。
+func NormalizeAddress(addr string) string {
+	addr = strings.TrimSpace(addr)
+	if ip := net.ParseIP(addr); ip != nil {
+		return ip.String()
+	}
+	return addr
+}
+
 // Load 读取黑名单，仅返回尚未过期的 IP 及其记录时间。
 // 文件不存在时返回空 map（首次运行属正常情况）；文件损坏或无法读取时返回错误，
 // 调用方不得把该错误降级为"空黑名单继续"，否则过滤会静默失效。
@@ -53,14 +70,15 @@ func Load(path string, now time.Time) (map[string]time.Time, error) {
 
 	valid := make(map[string]time.Time, len(entries))
 	for _, entry := range entries {
-		if entry.Address == "" || entry.AddedAt.IsZero() {
+		addr := NormalizeAddress(entry.Address)
+		if addr == "" || entry.AddedAt.IsZero() {
 			// 无时间戳的旧条目无法判断是否已过期，按过期处理。
 			continue
 		}
 		if now.Sub(entry.AddedAt) >= DefaultTTL {
 			continue
 		}
-		valid[entry.Address] = entry.AddedAt
+		valid[addr] = entry.AddedAt
 	}
 	return valid, nil
 }
@@ -83,7 +101,8 @@ func Add(path string, addrs []string, now time.Time) (added, pruned, total int, 
 
 	valid := make(map[string]time.Time, len(entries))
 	for _, entry := range entries {
-		if entry.Address == "" || entry.AddedAt.IsZero() {
+		addr := NormalizeAddress(entry.Address)
+		if addr == "" || entry.AddedAt.IsZero() {
 			pruned++
 			continue
 		}
@@ -91,11 +110,13 @@ func Add(path string, addrs []string, now time.Time) (added, pruned, total int, 
 			pruned++
 			continue
 		}
-		valid[entry.Address] = entry.AddedAt
+		valid[addr] = entry.AddedAt
 	}
 
 	for _, raw := range addrs {
-		addr := strings.TrimSpace(raw)
+		// 规范化后去重：同一地址的不同文本形式（IPv6 大小写/压缩/前导零）
+		// 视为同一条目，避免重复记录。
+		addr := NormalizeAddress(raw)
 		if addr == "" {
 			continue
 		}

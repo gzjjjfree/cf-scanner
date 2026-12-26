@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"strings"
 	"syscall"
 )
 
@@ -21,6 +22,12 @@ func launchHelpWindow() error {
 	executable, err := os.Executable()
 	if err != nil {
 		return err
+	}
+
+	// 路径中的引号会破坏 cmd /S 的引号剥离规则（且 Windows 路径本身
+	// 不允许含引号），直接拒绝而不是拼出被截断的命令行。
+	if strings.ContainsRune(executable, '"') {
+		return fmt.Errorf("可执行路径包含非法引号字符: %q", executable)
 	}
 
 	cmd := exec.Command("cmd")

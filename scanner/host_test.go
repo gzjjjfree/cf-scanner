@@ -61,7 +61,7 @@ func TestScanIPInvalidDomainDoesNotPanic(t *testing.T) {
 	defer cancel()
 
 	// 非法 URL 应提前返回 false，不应在 url.Parse 后对 nil 取值
-	if res := ScanIP(ctx, "192.0.2.1", "http://[::1", 500*time.Millisecond, 1000); res.isSuccess {
+	if res := ScanIP(ctx, "192.0.2.1", "http://[::1", 500*time.Millisecond, 1000); res.IsSuccess {
 		t.Error("非法域名不应返回成功")
 	}
 }

@@ -8,19 +8,35 @@ import (
 )
 
 // ListenForStopKey 监听键盘输入，支持 Esc 优雅取消和上下文 cancellation。
+// hint 是打印给用户的操作提示语（按分支定制语义：扫描分支说明"保存速度
+// 正常的节点结果"，WS 检测分支说明"中断检测"），空串时不打印提示。
 //
 // 通过 context cancellation 协调退出流程，确保 keyboard.Close() 始终执行，
 // 避免 Linux 终端保持原始模式（非回显状态）。
-func ListenForStopKey(ctx context.Context, cancel context.CancelFunc, done chan struct{}) {
-	events, err := keyboard.GetKeys(10)
-	if err != nil {
-		fmt.Println("无法初始化键盘监听:", err)
+func ListenForStopKey(ctx context.Context, cancel context.CancelFunc, done chan struct{}, hint string) {
+	// 边界情况：信号（SIGINT/SIGTERM/SIGHUP）可能在键盘初始化之前到达，
+	// 此时 ctx 已被取消。若仍调用 GetKeys 会不必要地启用原始模式，
+	// 产生一个短暂的"打字不回显"窗口。提前检查 ctx 状态，跳过初始化。
+	if ctx.Err() != nil {
 		close(done)
 		return
 	}
-	// guarantee keyboard.Close() is always called, ensuring terminal is restored
-	defer keyboard.Close()
+
+	events, err := keyboard.GetKeys(10)
+	if err != nil {
+		fmt.Println("无法初始化键盘监听:", err)
+		// 边界情况：initConsole 可能在设置原始模式后、完全初始化前失败，
+		// 此时终端已处于原始模式。尝试调用 Close() 恢复（若库内部未启动
+		// 则 Close 为 no-op，不会报错），确保终端状态一致。
+		_ = keyboard.Close()
+		close(done)
+		return
+	}
+	// defer 为 LIFO：keyboard.Close() 必须先于 close(done) 执行，
+	// 调用方 <-keyDone 返回时终端才已恢复非原始模式；若顺序颠倒，
+	// 主流程可能在 Close() 完成前退出进程，终端残留原始模式（打字不回显）。
 	defer close(done)
+	defer keyboard.Close()
 
 	stopped := make(chan struct{})
 	go func() {
@@ -32,7 +48,7 @@ func ListenForStopKey(ctx context.Context, cancel context.CancelFunc, done chan 
 			case ev := <-events:
 				if ev.Err != nil {
 					if ev.Key == keyboard.KeyEsc {
-						// 未识别的转义序列（如 Alt+组合键）：忽略，避免误停止
+						// 以 ESC 开头但未识别的转义序列：忽略，避免误停止
 						continue
 					}
 					// 键盘读取失败：停止扫描，否则用户将无法再用 Esc 停止。
@@ -43,7 +59,10 @@ func ListenForStopKey(ctx context.Context, cancel context.CancelFunc, done chan 
 					}
 					return
 				}
-				if ev.Key == keyboard.KeyEsc {
+				// 真实 Esc 的 Rune == 0；Alt+组合键同样产生 KeyEsc，
+				// 但 Rune 非零（按下的 Alt 组合字符，见库的 parse_escape_sequence），
+				// 必须区分——否则扫描中按 Alt+任意键会误触发停止。
+				if ev.Key == keyboard.KeyEsc && ev.Rune == 0 {
 					StatusMutex.Lock()
 					Status.WaitStop = true
 					StatusMutex.Unlock()
@@ -54,7 +73,9 @@ func ListenForStopKey(ctx context.Context, cancel context.CancelFunc, done chan 
 		}
 	}()
 
-	fmt.Println("\n[操作提示] 按 [Esc] 键可优雅停止扫描并保存当前结果，按 [Ctrl+C] 也可优雅退出。")
+	if hint != "" {
+		fmt.Println("\n[操作提示] " + hint)
+	}
 
 	// 等待扫描结束（ctx取消或Esc按键）。读协程通过 close(stopped) 通知退出，
 	// 再由主协程等待 goroutine 完全结束，确保 keyboard.Close() 已执行。

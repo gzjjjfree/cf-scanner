@@ -1,0 +1,28 @@
+# 统一行尾：仓库内一律以 LF 存储，checkout 时也保持 LF
+# （Windows 上由编辑器/工具处理，避免再次引入 CRLF）
+* text=auto eol=lf
+
+# 二进制文件不做行尾/文本转换
+*.png binary
+*.ico binary
+*.woff2 binary
+*.exe binary
+*.zip binary
+*.app binary
+*.dll binary
+*.so binary
+*.dylib binary
+
+# Go 源码强制 LF
+*.go text eol=lf
+*.mod text eol=lf
+*.sum text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.json text eol=lf
+*.md text eol=lf
+*.js text eol=lf
+*.css text eol=lf
+*.html text eol=lf
+*.sh text eol=lf
+*.txt text eol=lf
