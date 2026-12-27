@@ -268,7 +268,7 @@ func RunDeepTest(ctx context.Context, conf ScanConfig, outCount int, finalResult
 	loggerAdapter := logwriter.New(l)
 	bar := progressbar.NewOptions(limit,
 		progressbar.OptionSetWriter(loggerAdapter),
-		progressbar.OptionSetDescription("    正在深度测速"),
+		progressbar.OptionSetDescription("    正在下载测速"),
 		progressbar.OptionEnableColorCodes(l.GetColorCodes()),
 		progressbar.OptionShowBytes(false),
 		progressbar.OptionSetWidth(20),

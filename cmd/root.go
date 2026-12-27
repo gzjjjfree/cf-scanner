@@ -181,6 +181,13 @@ func init() {
 	// 如果你想修改默认的帮助信息展示，可以在这里微调
 	rootCmd.Flags().SortFlags = false // 禁用按字母排序，改为按代码定义的顺序显示（更符合逻辑）
 
+	// 自定义 Flags 帮助渲染：说明文本换行时续行与说明列（第一个字）对齐，
+	// 并按显示宽度（CJK 全角算 2 列）计算，避免 pflag 默认按字节宽度错位。
+	// cobra 无 SetFlagUsageFunc，通过自定义 UsageFunc 替换 Flags 段的渲染。
+	rootCmd.SetUsageFunc(func(c *cobra.Command) error {
+		return writeUsage(c)
+	})
+
 	// 运行期错误（Run 内部返回）不应附带整段 usage 噪音；
 	// flag 解析错误仍由 cobra 打印 "Error: ..." 提示（SilenceErrors 保持 false）。
 	rootCmd.SilenceUsage = true
