@@ -301,7 +301,7 @@ func RunDeepTest(ctx context.Context, conf ScanConfig, outCount int, finalResult
 				bar.Add(1)
 
 				if wsBlocked {
-					l.WriteLog(fmt.Sprintf("⚠️ [%s] WS 连接被封锁，跳过测速\n", bestIP))
+					l.WriteLog(fmt.Sprintf("跳过测速：⚠️ [%s] WS 连接被封锁\n", bestIP))
 					mu.Lock()
 					invalidIPs = append(invalidIPs, types.IPAddr{Address: bestIP}) // 记录失败者
 					mu.Unlock()
@@ -324,7 +324,7 @@ func RunDeepTest(ctx context.Context, conf ScanConfig, outCount int, finalResult
 				} else {
 					// 耗时并入成功日志单行输出（不再逐 IP 单独打印"下载耗费时间"，
 					// 避免 10 worker 并发时日志交错刷屏）
-					l.WriteLog(fmt.Sprintf("🚀 [%s] 速度: %.2f MB/s（耗时 %.2fs）\n", bestIP, speed, elapsed.Seconds()))
+					l.WriteLog(fmt.Sprintf("测速通过： [%s]（%.2f MB/s 耗时 %.2fs）\n", bestIP, speed, elapsed.Seconds()))
 				}
 
 				mu.Lock()
