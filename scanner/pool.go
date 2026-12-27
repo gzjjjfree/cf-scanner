@@ -316,7 +316,7 @@ func RunDeepTest(ctx context.Context, conf ScanConfig, outCount int, finalResult
 					if errors.Is(err, ErrFirstByteTimeout) {
 						continue
 					}
-					l.WriteLog(fmt.Sprintf("下载测速异常: %v [%s]\n", err, bestIP))
+					l.WriteLog(fmt.Sprintf("    下载测速异常: %v [%s]\n", err, bestIP))
 					continue
 				} else if speed < conf.MinSpeed {
 					l.WriteLog(fmt.Sprintf("    速率过低: [%s] 速度: %.2f MB/s\n", bestIP, speed))
