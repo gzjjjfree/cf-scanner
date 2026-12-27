@@ -17,8 +17,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gzjjjfree/cf-scanner/internal/notwork"
-	"github.com/gzjjjfree/cf-scanner/internal/types"
+	"github.com/gzjjjfree/cf-scanner/v2/internal/notwork"
+	"github.com/gzjjjfree/cf-scanner/v2/internal/types"
 )
 
 // testLogger 是 utils 各函数所需的 types.Logger 桩：utils 只依赖

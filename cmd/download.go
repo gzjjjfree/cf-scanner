@@ -7,8 +7,8 @@ import (
 	"path"
 	"path/filepath"
 
-	"github.com/gzjjjfree/cf-scanner/scanner"
-	"github.com/gzjjjfree/cf-scanner/utils"
+	"github.com/gzjjjfree/cf-scanner/v2/scanner"
+	"github.com/gzjjjfree/cf-scanner/v2/utils"
 )
 
 // runDownload 下载 v2ray 定制版 v5-result 可执行文件到可执行文件所在目录。

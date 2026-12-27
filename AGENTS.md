@@ -3,10 +3,10 @@
 This file provides guidance to agents when working with code in this repository.
 
 ## Stack
-Go 1.25.5, module `github.com/gzjjjfree/cf-scanner`. CLI via cobra (the Wails GUI variant has been removed; CLI only).
+Go 1.25.5, module `github.com/gzjjjfree/cf-scanner/v2`. CLI via cobra (the Wails GUI variant has been removed; CLI only).
 
 ## Commands
-- CLI build: `go build -ldflags "-s -w -X 'github.com/gzjjjfree/cf-scanner/cmd.Version=<tag>'" -o cf-scanner .`
+- CLI build: `go build -ldflags "-s -w -X 'github.com/gzjjjfree/cf-scanner/v2/cmd.Version=<tag>'" -o cf-scanner .`
 - Run: `./cf-scanner --run` (needs `ip.txt` in cwd)
 - Tests live next to the code (`*_test.go`); no lint config. Verify with `go vet ./... && go test -race ./...`.
 - 完成任务（修改 Go 文件）后，收尾必须用 `gofmt -w` 格式化所有修改过的文件（不要只用 `gofmt -l` 检查），确保 `gofmt -l .` 输出为空。

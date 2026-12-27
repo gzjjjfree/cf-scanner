@@ -18,7 +18,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/gzjjjfree/cf-scanner/internal/fileutil"
+	"github.com/gzjjjfree/cf-scanner/v2/internal/fileutil"
 )
 
 const (

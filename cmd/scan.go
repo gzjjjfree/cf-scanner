@@ -4,8 +4,8 @@ import (
 	"context"
 	"fmt"
 
-	"github.com/gzjjjfree/cf-scanner/scanner"
-	"github.com/gzjjjfree/cf-scanner/utils"
+	"github.com/gzjjjfree/cf-scanner/v2/scanner"
+	"github.com/gzjjjfree/cf-scanner/v2/utils"
 	"github.com/spf13/cobra"
 )
 

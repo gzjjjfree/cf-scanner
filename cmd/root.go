@@ -7,8 +7,8 @@ import (
 	"os/signal"
 	"syscall"
 
-	"github.com/gzjjjfree/cf-scanner/internal/fileutil"
-	"github.com/gzjjjfree/cf-scanner/scanner"
+	"github.com/gzjjjfree/cf-scanner/v2/internal/fileutil"
+	"github.com/gzjjjfree/cf-scanner/v2/scanner"
 	"github.com/spf13/cobra"
 )
 

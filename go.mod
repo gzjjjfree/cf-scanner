@@ -1,4 +1,4 @@
-module github.com/gzjjjfree/cf-scanner
+module github.com/gzjjjfree/cf-scanner/v2
 
 go 1.25.5
 

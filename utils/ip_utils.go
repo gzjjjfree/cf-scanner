@@ -15,8 +15,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/gzjjjfree/cf-scanner/internal/notwork"
-	"github.com/gzjjjfree/cf-scanner/internal/types"
+	"github.com/gzjjjfree/cf-scanner/v2/internal/notwork"
+	"github.com/gzjjjfree/cf-scanner/v2/internal/types"
 )
 
 // ipListDownloader 下载 Cloudflare IP 列表；expectedSHA256 为空表示不校验，

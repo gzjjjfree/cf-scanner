@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gzjjjfree/cf-scanner/scanner"
+	"github.com/gzjjjfree/cf-scanner/v2/scanner"
 	"github.com/spf13/cobra"
 )
 

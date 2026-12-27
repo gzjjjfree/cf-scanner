@@ -14,7 +14,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/gzjjjfree/cf-scanner/internal/types"
+	"github.com/gzjjjfree/cf-scanner/v2/internal/types"
 )
 
 // 内容 "hello world" 的 SHA256，用于校验逻辑测试

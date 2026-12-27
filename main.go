@@ -5,7 +5,7 @@ import (
 	"os"
 	"runtime"
 
-	"github.com/gzjjjfree/cf-scanner/cmd"
+	"github.com/gzjjjfree/cf-scanner/v2/cmd"
 )
 
 func main() {

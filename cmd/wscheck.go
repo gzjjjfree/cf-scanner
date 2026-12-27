@@ -5,7 +5,7 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/gzjjjfree/cf-scanner/scanner"
+	"github.com/gzjjjfree/cf-scanner/v2/scanner"
 )
 
 // runWSCheck 检测已有结果文件中 WS 连接的可用性。

@@ -10,8 +10,8 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/gzjjjfree/cf-scanner/internal/logwriter"
-	"github.com/gzjjjfree/cf-scanner/internal/types"
+	"github.com/gzjjjfree/cf-scanner/v2/internal/logwriter"
+	"github.com/gzjjjfree/cf-scanner/v2/internal/types"
 	"github.com/schollz/progressbar/v3"
 )
 

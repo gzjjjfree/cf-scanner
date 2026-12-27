@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gzjjjfree/cf-scanner/internal/types"
+	"github.com/gzjjjfree/cf-scanner/v2/internal/types"
 )
 
 func readJSONAddresses(t *testing.T, path string) []string {

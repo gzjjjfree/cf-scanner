@@ -12,7 +12,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/gzjjjfree/cf-scanner/internal/types"
+	"github.com/gzjjjfree/cf-scanner/v2/internal/types"
 )
 
 // scanNetwork 按地址族决定 TCP 拨号网络：纯 IPv6 走 "tcp6"，

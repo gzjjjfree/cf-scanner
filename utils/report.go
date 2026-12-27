@@ -9,9 +9,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/gzjjjfree/cf-scanner/internal/fileutil"
-	"github.com/gzjjjfree/cf-scanner/internal/notwork"
-	"github.com/gzjjjfree/cf-scanner/internal/types"
+	"github.com/gzjjjfree/cf-scanner/v2/internal/fileutil"
+	"github.com/gzjjjfree/cf-scanner/v2/internal/notwork"
+	"github.com/gzjjjfree/cf-scanner/v2/internal/types"
 )
 
 // sanitizeCSVCell 防止 CSV 公式注入：Excel/LibreOffice 会把以 =、+、-、@、
