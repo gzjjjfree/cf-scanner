@@ -6,13 +6,58 @@ import (
 
 	"github.com/gzjjjfree/cf-scanner/scanner"
 	"github.com/gzjjjfree/cf-scanner/utils"
+	"github.com/spf13/cobra"
 )
 
-// runScan 执行完整扫描流程：IP 抽样 → 延迟扫描 → 深度测速 → 结果输出。
+// scanSourcePlan 描述本次扫描要读取的 IP 列表来源。-f/--file（IPv4）与
+// --ipv6-file（IPv6）的组合语义（由 resolveScanSources 解析）：
+//
+//  1. 两者都指定：各自读取对应文件并合并扫描；文件不存在时各自自动下载
+//     对应的官方列表（ips-v4 / ips-v6）到该路径；
+//  2. 仅指定其中一个：仅扫描该协议的列表，另一协议不扫描、不下载；
+//  3. 两者都未指定：自动下载官方 IPv4+IPv6 列表（ip.txt / ips-v6.txt），
+//     合并后扫描。
+type scanSourcePlan struct {
+	scanV4 bool   // 是否扫描 IPv4 列表
+	v4Path string // IPv4 列表文件路径（文件不存在时自动下载）
+	scanV6 bool   // 是否扫描 IPv6 列表
+	v6Path string // IPv6 列表文件路径（文件不存在时自动下载）
+}
+
+// resolveScanSources 从 CLI flag 解析出本次扫描的 IP 列表来源计划。
+//
+// -f 有默认值（ip.txt），conf.FilePath 恒非空，无法用"是否为空"判断
+// 用户是否显式指定，必须经 cmd.Flags().Changed("file") 判定；
+// --ipv6-file 默认为空串，非空即用户显式指定（Check() 已对其做路径清洗，
+// 非法/越界时回退 DefaultIPv6FilePath，此处拿到的总是可用路径）。
+func resolveScanSources(cmd *cobra.Command, conf scanner.ScanConfig) scanSourcePlan {
+	v4Explicit := cmd.Flags().Changed("file")
+	v6Explicit := conf.IPv6FilePath != ""
+
+	plan := scanSourcePlan{
+		scanV4: v4Explicit,
+		v4Path: conf.FilePath, // Check() 已回填/清洗，恒为工作目录内的有效路径
+		scanV6: v6Explicit,
+		v6Path: conf.IPv6FilePath,
+	}
+	if !v4Explicit && !v6Explicit {
+		// 场景 3：两者都未指定——自动下载官方 IPv4+IPv6 列表合并扫描。
+		// v4Path 即 flag 默认值 ip.txt；IPv6 回退到 DefaultIPv6FilePath，
+		// ParseIP/ParseIP6 会在文件不存在时自动下载对应官方列表到该路径。
+		plan.scanV4 = true
+		plan.scanV6 = true
+		plan.v6Path = scanner.DefaultIPv6FilePath
+	}
+	return plan
+}
+
+// runScan 执行完整扫描流程：IP 抽样 → 连通性扫描 → 深度测速 → 结果输出。
+// plan 是要扫描的 IP 列表来源（见 scanSourcePlan/resolveScanSources，由
+// CLI 层从 -f/--ipv6-file 解析）：决定扫描哪些协议、各自读取哪个文件。
 // cancel 传给键盘监听协程：按 Esc 时取消 ctx，使扫描/测速优雅停止。
 // stopper 协调 Esc 停止标志：监听协程置位、本函数在阶段边界 Take() 读取，
 // 每次扫描独立创建，无跨调用状态残留（取代旧的全局 Status/StatusMutex）。
-func runScan(ctx context.Context, cancel context.CancelFunc, conf scanner.ScanConfig) {
+func runScan(ctx context.Context, cancel context.CancelFunc, conf scanner.ScanConfig, plan scanSourcePlan) {
 	// Esc 键盘监听在扫描分支启动：下载/帮助等场景没有"停止扫描"语义，
 	// 若也启动会打印误导性的操作提示。WS 检测分支（runWSCheck）自行
 	// 启动监听（提示语为 wsHint），与此处互不影响。
@@ -32,50 +77,67 @@ func runScan(ctx context.Context, cancel context.CancelFunc, conf scanner.ScanCo
 		<-keyDone // 再等待监听协程完全退出（keyboard.Close 已执行）
 	}()
 
-	// 打印启动参数预览（可选）
+	// 打印启动参数预览：按来源计划列出实际参与扫描的协议文件
+	// （仅传 --ipv6-file 时不打印 IPv4，避免误导用户以为默认 ip.txt 也在扫描）
 	fmt.Println("🎯 开始扫描任务...")
-	fmt.Printf("   [文件]: %s  [并发]: %d  [抽样]: %d/段  [目标]: %s\n", conf.FilePath, conf.NThreads, conf.TestNum, conf.SniDomain)
-	if conf.IPv6FilePath != "" {
-		fmt.Printf("   [IPv6]: %s\n", conf.IPv6FilePath)
+	if plan.scanV4 {
+		fmt.Printf("   [IPv4 文件]: %s\n", plan.v4Path)
 	}
+	if plan.scanV6 {
+		fmt.Printf("   [IPv6 文件]: %s\n", plan.v6Path)
+	}
+	fmt.Printf("   [并发]: %d  [抽样]: %d/段  [目标]: %s\n", conf.NThreads, conf.TestNum, conf.SniDomain)
 	fmt.Printf("   [过滤]: 延迟 <%dms, 最低下载速度 >%v, 保留的数量 %v, 扫描超时 %ds, 测速超时 %ds \n\n", conf.MaxLatency, conf.MinSpeed, conf.FinalCount, conf.ScanTimeout, conf.SpeedTimeout)
 	if conf.BlacklistPath != "" {
 		fmt.Printf("   [黑名单]: %s（读取过滤 + 失败写入）\n\n", conf.BlacklistPath)
 	}
 
-	// 对 IP 段进行随机抽样。perr 非 nil 表示读取/下载/黑名单等
-	// 基础性失败（具体原因已由 ParseIP 通过 logger 输出）：此处不立即退出，
-	// 仅告警后继续——若配置了 --ipv6-file，IPv4 失败后仍尝试 IPv6 列表，
-	// 合并后在下方统一判断总数，两者都不可用才退出。
-	ipGroups, actualTaskCount, perr := utils.ParseIP(ctx, conf.FilePath, conf.TestNum, conf.IPListSHA256, conf.BlacklistPath, cliLogger)
-	if perr != nil {
-		printErr("⚠️ IPv4 列表 [%s] 解析失败：%v\n", conf.FilePath, perr)
+	// 按来源计划加载各协议 IP 列表（文件不存在时 ParseIP/ParseIP6 内部
+	// 自动下载对应官方列表）。err 非 nil 表示读取/下载/黑名单等基础性失败
+	// （具体原因已由 ParseIP/ParseIP6 通过 logger 输出）：此处不立即退出，
+	// 仅告警后继续尝试另一来源——合并后在下方统一判断总数。
+	// 异常语义按启用来源数区分：
+	//   - 双来源（场景 1/3）：一个失败仅告警，另一个有效仍可继续扫描，
+	//     两者都拿不到可扫描 IP 才退出；
+	//   - 单来源（场景 2）：该来源失败/为空时总数为 0，走下方同一退出路径。
+	var ipGroups [][]string
+	var actualTaskCount int
+	var v4Err, v6Err error
+
+	if plan.scanV4 {
+		groups, count, err := utils.ParseIP(ctx, plan.v4Path, conf.TestNum, conf.IPListSHA256, conf.BlacklistPath, cliLogger)
+		v4Err = err
+		switch {
+		case err != nil:
+			printErr("⚠️ IPv4 列表 [%s] 解析失败：%v\n", plan.v4Path, err)
+		case count > 0:
+			ipGroups = append(ipGroups, groups...)
+			actualTaskCount += count
+		default:
+			printErr("⚠️ IPv4 列表 [%s] 未解析出可扫描 IP\n", plan.v4Path)
+		}
 	}
 
-	// 可选：--ipv6-file 追加 IPv6 地址列表，与 IPv4 列表合并扫描。
-	// IPv6 列表解析失败（文件损坏/下载失败）时仅告警；
-	// 合并后再统一判断总数：IPv4 不可用但 IPv6 有效时仍可继续扫描，
-	// 两者都不可用才退出——IPv6 是用户显式追加的来源，既不单独否决
-	// 任务，也不静默吞掉 IPv4 的失败（ParseIP 已经 logger 输出原因）。
-	if v6File := conf.IPv6FilePath; v6File != "" {
-		v6Groups, v6Count, v6err := utils.ParseIP6(ctx, v6File, conf.TestNum, conf.IPv6ListSHA256, conf.BlacklistPath, cliLogger)
+	if plan.scanV6 {
+		groups, count, err := utils.ParseIP6(ctx, plan.v6Path, conf.TestNum, conf.IPv6ListSHA256, conf.BlacklistPath, cliLogger)
+		v6Err = err
 		switch {
-		case v6err != nil:
-			printErr("⚠️ IPv6 列表 [%s] 解析失败：%v\n", v6File, v6err)
-		case v6Count > 0:
-			ipGroups = append(ipGroups, v6Groups...)
-			actualTaskCount += v6Count
-			fmt.Printf("已追加 IPv6 列表 [%s]：%d 个 IP\n", v6File, v6Count)
+		case err != nil:
+			printErr("⚠️ IPv6 列表 [%s] 解析失败：%v\n", plan.v6Path, err)
+		case count > 0:
+			ipGroups = append(ipGroups, groups...)
+			actualTaskCount += count
 		default:
-			fmt.Printf("⚠️ IPv6 列表 [%s] 未解析出可扫描 IP\n", v6File)
+			printErr("⚠️ IPv6 列表 [%s] 未解析出可扫描 IP\n", plan.v6Path)
 		}
 	}
 
 	if actualTaskCount <= 0 {
 		switch {
-		case perr != nil:
-			// IPv4 解析失败（原因见上方日志）且未获得可用 IPv6 地址
-			fmt.Println("IPv4 列表解析失败，且没有可扫描的 IPv6 地址，结束扫描！")
+		case v4Err != nil || v6Err != nil:
+			// 至少一个来源发生读取/下载/黑名单等基础性失败，且未获得任何
+			// 可扫描 IP（具体原因已由 ParseIP/ParseIP6 通过 logger 输出）
+			fmt.Println("IP 列表解析失败，结束扫描！（具体原因见上方日志）")
 		case conf.BlacklistPath != "":
 			fmt.Println("没有可扫描的 IP（文件为空，或条目全部无效/被黑名单过滤），结束扫描！")
 		default:
@@ -84,7 +146,8 @@ func runScan(ctx context.Context, cancel context.CancelFunc, conf scanner.ScanCo
 		return
 	}
 
-	// 扫描延迟（worker 数/域名/延迟阈值均在 conf 内，单一来源）
+	// 扫描延迟（worker 数/域名/延迟阈值均在 conf 内，单一来源）：
+	// 握手成功且延迟达标的 IP 才保留进入深度测速
 	finalResults, serr := scanner.RunScanPool(ctx, conf, ipGroups, actualTaskCount, cliLogger)
 	if serr != nil {
 		// 无效测试地址等基础性失败终止：原因已由 RunScanPool 通过 logger 输出。

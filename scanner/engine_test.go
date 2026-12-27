@@ -164,6 +164,19 @@ func (l *testLogger) contains(substr string) bool {
 	return false
 }
 
+// count 统计日志中出现指定子串的次数（同一消息可能重复出现）。
+func (l *testLogger) count(substr string) int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	n := 0
+	for _, m := range l.msgs {
+		if strings.Contains(m, substr) {
+			n++
+		}
+	}
+	return n
+}
+
 // ---------------------------------------------------------------------------
 // speedDialTimeout
 // ---------------------------------------------------------------------------
@@ -202,18 +215,24 @@ func TestScanIPWithSNI_CanceledContext(t *testing.T) {
 	if res.IsSuccess {
 		t.Fatal("已取消的上下文不应探测成功")
 	}
+	if res.Connected {
+		t.Fatal("已取消的上下文不应标记为连通")
+	}
 	if res.IP != "127.0.0.1" {
 		t.Fatalf("IP = %q, want 127.0.0.1", res.IP)
 	}
 }
 
-// TestScanIP_UnreachableIP 验证不可达 IP 判为失败。
+// TestScanIP_UnreachableIP 验证不可达 IP 判为失败且不连通。
 // 127.0.0.1:443 无监听时拨号立即被拒绝；即便本机恰好有服务监听 443，
 // 非 TLS 服务或证书不匹配也会使握手失败，两种情况都应判失败。
 func TestScanIPWithSNI_UnreachableIP(t *testing.T) {
 	res := scanIPWithSNI(context.Background(), "127.0.0.1", "example.com", 2*time.Second, 10000)
 	if res.IsSuccess {
 		t.Fatal("不可达 IP 不应探测成功")
+	}
+	if res.Connected {
+		t.Fatal("不可达 IP 不应标记为连通")
 	}
 }
 
@@ -275,11 +294,40 @@ func TestScanIPWithSNI_TLSHandshakeSuccess(t *testing.T) {
 	if !res.IsSuccess {
 		t.Fatalf("TLS 握手成功应返回 IsSuccess=true: %+v", res)
 	}
+	if !res.Connected {
+		t.Fatalf("TLS 握手成功应返回 Connected=true: %+v", res)
+	}
 	if res.IP != "127.0.0.1" {
 		t.Fatalf("IP = %q, want 127.0.0.1", res.IP)
 	}
 	if res.RawLatency < 0 {
 		t.Fatalf("RawLatency = %d, 应非负", res.RawLatency)
+	}
+	if !strings.HasSuffix(res.Latency, "ms") {
+		t.Fatalf("Latency = %q, 应以 ms 结尾", res.Latency)
+	}
+}
+
+// TestScanIPWithSNI_LatencyExceededStillConnected 验证：TCP+TLS 握手成功
+// 但延迟超过阈值时，结果标记为连通（Connected=true、IsSuccess=false、
+// 延迟字段照常填充）——Connected 仅用于区分失败原因（不连通 vs 延迟超标），
+// 该 IP 不会进入深度测速（RunScanPool 只收集 IsSuccess=true 的结果）。
+// latency=-1 使 latencyUs > latency*1000 恒真，确定性构造"延迟超标"分支。
+// 需要绑定 127.0.0.1:443，非特权环境自动跳过。
+func TestScanIPWithSNI_LatencyExceededStillConnected(t *testing.T) {
+	startTLSOn443(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	res := scanIPWithSNI(context.Background(), "127.0.0.1", "example.com", 5*time.Second, -1)
+	if !res.Connected {
+		t.Fatalf("握手成功应标记为连通: %+v", res)
+	}
+	if res.IsSuccess {
+		t.Fatal("延迟超标项 IsSuccess 应为 false")
+	}
+	if res.RawLatency < 0 {
+		t.Fatalf("RawLatency = %d, 延迟超标项也应填充延迟字段", res.RawLatency)
 	}
 	if !strings.HasSuffix(res.Latency, "ms") {
 		t.Fatalf("Latency = %q, 应以 ms 结尾", res.Latency)

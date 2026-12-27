@@ -11,7 +11,8 @@ type FinalResult struct {
 	Latency     string    `json:"-"` // 用于展示和 CSV 的字符串
 	DownloadMBs float64   `json:"-"` // 下载速度
 	RawLatency  int64     `json:"-"` // 内部排序用的数值 (µs，微秒精度避免亚毫秒差异丢失)
-	IsSuccess   bool      `json:"-"` // 探测是否成功（跨包可见，故导出）
+	Connected   bool      `json:"-"` // TCP 拨号 + TLS 握手是否成功（跨包可见，故导出）。仅用于区分失败原因：不连通（Connected=false）与连通但延迟超标（Connected=true、IsSuccess=false）
+	IsSuccess   bool      `json:"-"` // 扫描是否达标（连通且延迟在阈值内；跨包可见，故导出）。扫描阶段只保留达标结果进入深度测速
 	CreatedAt   time.Time `json:"-"` // 记录测试时间
 }
 

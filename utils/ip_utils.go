@@ -40,7 +40,8 @@ var downloadIPListFile ipListDownloader = func(ctx context.Context, url, filenam
 }
 
 // ParseIP 读取 IPv4 地址列表文件（每行 CIDR/单 IP，或 JSON 格式）；
-// 文件不存在时自动下载 Cloudflare 官方 IPv4 列表（IPv4ListURL）到该路径后重新读取。
+// 文件不存在或读取失败（权限等）时，自动下载 Cloudflare 官方 IPv4 列表
+// （IPv4ListURL）覆盖到该路径后重新读取。
 // 自动下载且 expectedSHA256 为空（fail-open 默认）时，会输出"未校验"醒目告警。
 // testCount 为每段抽样目标：内部钳制到 [1, 5000]（≤0 回退默认 500，
 // >5000 钳制为 5000 并告警），直接调用方传超大值也不会物化大段。
@@ -53,8 +54,8 @@ func ParseIP(ctx context.Context, ipFile string, testCount int, expectedSHA256 s
 	return parseIP(ctx, ipFile, testCount, expectedSHA256, IPv4ListURL, blacklistPath, "ip-list-sha256", l)
 }
 
-// ParseIP6 读取 IPv6 地址列表文件；文件不存在时自动下载 Cloudflare
-// 官方 IPv6 列表（IPv6ListURL）到该路径后重新读取。
+// ParseIP6 读取 IPv6 地址列表文件；文件不存在或读取失败（权限等）时，
+// 自动下载 Cloudflare 官方 IPv6 列表（IPv6ListURL）覆盖到该路径后重新读取。
 // 自动下载且 expectedSHA256 为空（fail-open 默认）时，会输出"未校验"醒目告警。
 // 条目支持 IPv6 CIDR、单个 IPv6 地址及 JSON 格式，语义与 ParseIP 一致
 // （含 testCount 钳制与 blacklistPath 黑名单开关语义）。
@@ -78,16 +79,19 @@ func parseIP(ctx context.Context, ipFile string, testCount int, expectedSHA256, 
 		}
 	}
 
-	// 读取并解析 IP 段文件
+	// 读取并解析 IP 段文件：文件不存在或读取失败（权限等）时，自动下载
+	// 官方列表覆盖到该路径后重新读取（downloadToFile 经临时文件 + 原子
+	// rename 覆盖，不会留下半截文件）。
 	cidrList, isJSONInput, err := ReadLines(ipFile)
 	if err != nil {
-		if !os.IsNotExist(err) {
-			// 文件存在但无法读取（权限、路径不是文件等），不要覆盖用户的数据
-			l.WriteLog(fmt.Sprintf("无法读取 IP 文件 %s: %v\n请检查文件路径、权限及文件格式\n", ipFile, err))
-			return nil, 0, fmt.Errorf("无法读取 IP 文件 %s: %w", ipFile, err)
+		if os.IsNotExist(err) {
+			l.WriteLog(fmt.Sprintf("读取 IP 文件出错, 正下载 IP 文件重新读取......！\n目标路径: %s\n", ipFile))
+		} else {
+			// 文件存在但无法读取（权限、路径不是文件等）：同样自动下载官方
+			// 列表覆盖该路径后重试，而非直接中止——用户指定的文件可能只是
+			// 临时不可读（权限/挂载问题），官方列表兜底可让扫描继续。
+			l.WriteLog(fmt.Sprintf("读取 IP 文件出错: %v\n无法读取该文件，正下载官方 IP 列表覆盖后重新读取......！\n目标路径: %s\n", err, ipFile))
 		}
-
-		l.WriteLog(fmt.Sprintf("读取 IP 文件出错, 正下载 IP 文件重新读取......！\n目标路径: %s\n", ipFile))
 		if dir := filepath.Dir(ipFile); dir != "." {
 			if merr := os.MkdirAll(dir, 0o755); merr != nil {
 				l.WriteLog(fmt.Sprintf("无法创建 IP 文件所在目录 %s: %v\n", dir, merr))

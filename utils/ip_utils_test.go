@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -168,6 +169,62 @@ func TestParseIPDownloadsToCustomPath(t *testing.T) {
 	}
 	if !logger.contains("目标路径: " + target) {
 		t.Fatalf("log should report the download target, got: %v", logger.msgs)
+	}
+}
+
+// 读取失败（文件存在但权限不足）时同样自动下载官方列表覆盖该路径后
+// 重新读取，而不是直接中止扫描（与"文件不存在"分支行为一致）。
+func TestParseIPRedownloadsWhenFileUnreadable(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows 不支持 POSIX 权限位，无法构造读取失败场景")
+	}
+	dir := t.TempDir()
+	t.Chdir(dir)
+	if err := os.WriteFile("notwork.json", []byte("[]"), 0o644); err != nil {
+		t.Fatalf("write notwork.json: %v", err)
+	}
+
+	ipFile := "ip.txt"
+	if err := os.WriteFile(ipFile, []byte("192.0.2.0/30\n"), 0o644); err != nil {
+		t.Fatalf("write ip.txt: %v", err)
+	}
+	if err := os.Chmod(ipFile, 0o000); err != nil {
+		t.Fatalf("chmod ip.txt: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(ipFile, 0o644) })
+
+	original := downloadIPListFile
+	defer func() { downloadIPListFile = original }()
+	downloaded := false
+	downloadIPListFile = func(ctx context.Context, url, filename, expectedSHA256 string, l types.Logger) error {
+		downloaded = true
+		if filename != ipFile {
+			t.Fatalf("download target = %q, want %q", filename, ipFile)
+		}
+		if url != IPv4ListURL {
+			t.Fatalf("download URL = %q, want %q", url, IPv4ListURL)
+		}
+		// 真实 downloadToFile 经临时文件 + rename 覆盖目标；测试 stub 先
+		// 恢复权限再写入（os.WriteFile 对已存在文件不改权限，0o000 时无法打开）
+		if err := os.Chmod(filename, 0o644); err != nil {
+			return err
+		}
+		return os.WriteFile(filename, []byte("198.51.100.0/30\n"), 0o644)
+	}
+
+	logger := &testLogger{}
+	groups, count, perr := ParseIP(context.Background(), ipFile, 3, "", "notwork.json", logger)
+	if perr != nil {
+		t.Fatalf("读取失败应触发自动下载而非中止: %v", perr)
+	}
+	if !downloaded {
+		t.Fatal("读取失败时未触发自动下载")
+	}
+	if count != 2 || len(groups) != 1 {
+		t.Fatalf("count/groups = %d/%d, want 2/1（下载覆盖后的列表）", count, len(groups))
+	}
+	if !logger.contains("无法读取该文件") || !logger.contains("正下载官方 IP 列表覆盖后重新读取") {
+		t.Fatalf("log should explain the re-download, got: %v", logger.msgs)
 	}
 }
 
@@ -929,32 +986,36 @@ func TestReadLinesJSONPrefixButInvalidReturnsError(t *testing.T) {
 	}
 }
 
-// 端到端回归（B12）：JSON 前缀但解析失败的 IP 文件必须中止扫描并给出明确提示，
-// 不得退化为文本解析产生大量"格式无效"报错，也不得触发自动下载。
+// 端到端回归（B12）：JSON 前缀但解析失败的 IP 文件，按"读取失败"处理——
+// 自动下载官方列表覆盖该路径后重新读取；下载覆盖后的文件为合法 JSON 时
+// 扫描正常继续，绝不退化为文本解析产生大量"格式无效"报错。
 func TestParseIPAbortsOnMalformedJSONFile(t *testing.T) {
 	dir := t.TempDir()
 	t.Chdir(dir)
 	if err := os.WriteFile("ip.txt", []byte("[{\"address\": \"192.0.2.0/30\"}\n"), 0o644); err != nil {
 		t.Fatalf("write ip.txt: %v", err)
 	}
+	if err := os.WriteFile("notwork.json", []byte("[]"), 0o644); err != nil {
+		t.Fatalf("write notwork.json: %v", err)
+	}
 
 	original := downloadIPListFile
 	defer func() { downloadIPListFile = original }()
 	downloadIPListFile = func(ctx context.Context, url, filename, expectedSHA256 string, l types.Logger) error {
-		t.Fatalf("download must not be triggered for a malformed JSON file")
-		return nil
+		if filename != "ip.txt" {
+			t.Fatalf("download target = %q, want ip.txt", filename)
+		}
+		// 覆盖为合法 JSON 列表，模拟官方列表下载成功
+		return os.WriteFile(filename, []byte("[{\"address\": \"198.51.100.1\"}]"), 0o644)
 	}
 
 	logger := &testLogger{}
 	groups, count, perr := ParseIP(context.Background(), "ip.txt", 3, "", "notwork.json", logger)
-	if perr == nil {
-		t.Fatal("ParseIP should return an error on malformed JSON file")
+	if perr != nil {
+		t.Fatalf("读取失败应触发自动下载覆盖而非中止: %v", perr)
 	}
-	if groups != nil || count != 0 {
-		t.Fatalf("groups/count = %v/%d, want nil/0 (scan must abort on malformed JSON)", groups, count)
-	}
-	if !logger.contains("JSON") {
-		t.Fatalf("log should report the JSON parse failure, got: %v", logger.msgs)
+	if count != 1 || len(groups) != 1 {
+		t.Fatalf("count/groups = %d/%d, want 1/1（下载覆盖后的合法列表）", count, len(groups))
 	}
 	if logger.contains("格式无效") {
 		t.Fatalf("log must not fall back to per-line text parsing, got: %v", logger.msgs)

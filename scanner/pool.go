@@ -50,6 +50,10 @@ type ProgressLogger interface {
 // 此时返回 nil 结果——调用方必须据此终止，不得把"无效域名终止"误报为
 // "没有 IP 通过测试"之类的网络诊断结论。error 为 nil 且结果为空才是
 // "所有 IP 均未通过连通性/延迟测试"。
+//
+// 结果保留策略：只保留握手成功且延迟达标的 IP（IsSuccess=true）进入
+// 深度测速；不连通与延迟超标的 IP 均不保留（Connected 字段仅用于区分
+// 失败原因，不参与收集）。
 func RunScanPool(ctx context.Context, conf ScanConfig, ipGroups [][]string, total int, l ProgressLogger) ([]types.FinalResult, error) {
 	// 兜底：RunScanPool 是导出 API，直接调用方可能未经 Check() 钳制。
 	// NThreads <= 0 时不会启动任何 worker，投放协程填满缓冲后永久阻塞在
@@ -62,9 +66,9 @@ func RunScanPool(ctx context.Context, conf ScanConfig, ipGroups [][]string, tota
 
 	// MaxLatency 兜底：scanIPWithSNI 以 latencyUs > latency*1000 比较（latency
 	// 单位 ms）。MaxLatency > math.MaxInt64/1000 时 latency*1000 溢出为负数，
-	// 所有 IP 都被判为"延迟超标"（静默空结果）；MaxLatency <= 0 同样全判超标。
-	// 兜底：过大值钳制到最大不溢出值（保留"近乎不限"语义），无效值用 Check()
-	// 的默认值 200，并告警（conf 按值传入，修改不影响调用方）。
+	// 所有 IP 都被判为"延迟超标"（静默空结果）；MaxLatency <= 0 同样全判
+	// 超标。兜底：过大值钳制到最大不溢出值（保留"近乎不限"语义），无效值
+	// 用 Check() 的默认值 200，并告警（conf 按值传入，修改不影响调用方）。
 	const maxSafeLatencyMS = math.MaxInt64 / 1000
 	if conf.MaxLatency <= 0 {
 		l.WriteLog(fmt.Sprintf("⚠️ 最大延迟 %dms 无效，已使用默认值 200ms\n", conf.MaxLatency))
@@ -131,6 +135,7 @@ func RunScanPool(ctx context.Context, conf ScanConfig, ipGroups [][]string, tota
 						return
 					}
 
+					// 只保留握手成功且延迟达标的结果进入深度测速
 					if res.IsSuccess {
 						resultsChan <- res
 					}
@@ -180,7 +185,7 @@ func RunScanPool(ctx context.Context, conf ScanConfig, ipGroups [][]string, tota
 	close(resultsChan)
 	finalResults := <-resultsCh // 等待结果切片填充完毕
 
-	// 按延迟排序
+	// 按延迟排序：深度测速按此顺序投放，低延迟 IP 优先测速
 	sort.Slice(finalResults, func(i, j int) bool {
 		return finalResults[i].RawLatency < finalResults[j].RawLatency
 	})
@@ -190,11 +195,6 @@ func RunScanPool(ctx context.Context, conf ScanConfig, ipGroups [][]string, tota
 
 // deepTestWorkers 深度测速阶段的并发 worker 数
 const deepTestWorkers = 10
-
-// deepTestLimitFactor 深度测速的候选数量倍数：
-// 第一阶段（延迟过滤）可能通过几百上千个 IP，全部串行测速耗时为 N × 超时；
-// 只测延迟最优的前 outCount*factor 个，就足够优选出 outCount 个高质量 IP。
-const deepTestLimitFactor = 3
 
 // 启动测速（并发版）：worker 池并行测速，凑满 outCount 个合格 IP 即提前退出。
 // conf 为启动阶段构建好的只读配置（按值传入），worker 并发运行期间不会被修改。
@@ -243,8 +243,10 @@ func RunDeepTest(ctx context.Context, conf ScanConfig, outCount int, finalResult
 	var invalidIPs []types.IPAddr
 	var mu sync.Mutex
 
-	// 只测延迟最优的前 outCount*factor 个 IP，避免串行测完所有通过第一阶段的 IP
-	limit := min(len(finalResults), outCount*deepTestLimitFactor)
+	// 扫描阶段保留的全部达标 IP（IsSuccess=true）都进入深度测速
+	// （已按延迟排序、按序投放，低延迟 IP 优先测速）；凑满 outCount 个
+	// 合格 IP 即提前退出，合格 IP 不足时才会测完全部候选
+	limit := len(finalResults)
 
 	// 内部 context：凑满 outCount 个合格 IP 或用户手动停止时，立即取消所有测速
 	testCtx, cancelTest := context.WithCancel(ctx)
@@ -317,7 +319,7 @@ func RunDeepTest(ctx context.Context, conf ScanConfig, outCount int, finalResult
 					l.WriteLog(fmt.Sprintf("下载测速异常: %v [%s]\n", err, bestIP))
 					continue
 				} else if speed < conf.MinSpeed {
-					l.WriteLog(fmt.Sprintf("速率过低: [%s] 速度: %.2f MB/s\n", bestIP, speed))
+					l.WriteLog(fmt.Sprintf("    速率过低: [%s] 速度: %.2f MB/s\n", bestIP, speed))
 					continue
 				} else {
 					// 耗时并入成功日志单行输出（不再逐 IP 单独打印"下载耗费时间"，

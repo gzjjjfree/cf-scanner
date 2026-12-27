@@ -38,10 +38,13 @@ var rootCmd = &cobra.Command{
 	Use:   "cf-scanner",
 	Short: "高性能 Cloudflare IP 优选工具",
 	Long: `🚀 Cloudflare IP Scanner (Cli 版)
-能够快速扫描 IP 段，根据延迟和下载速度筛选出最优质的 Cloudflare 节点。
-输出的结果文件可以当输入的 IP 列表文件进行精选
-输出的 json 文件格式是 v2ray 改版 v5-result 读取 IP 池的格式
-扫描过程中按 [Esc] 可停止并保存已测速达标的节点，[Ctrl+C] 优雅退出`,
+ 能够快速扫描 IP 段，根据延迟和下载速度筛选出最优质的 Cloudflare 节点。
+ IP 列表来源：-f 指定 IPv4 文件，--ipv6-file 指定 IPv6 文件，两者合并扫描；
+ 仅指定其中一个时只扫描该协议；两者都未指定时自动下载 Cloudflare 官方
+ IPv4+IPv6 列表（ip.txt / ips-v6.txt）合并扫描。
+ 输出的结果文件可以当输入的 IP 列表文件进行精选
+ 输出的 json 文件格式是 v2ray 改版 v5-result 读取 IP 池的格式
+ 扫描过程中按 [Esc] 可停止并保存已测速达标的节点，[Ctrl+C] 优雅退出`,
 	Run: func(cmd *cobra.Command, args []string) {
 		// 优先处理版本号逻辑（无需 ctx/键盘/信号处理，提前返回）。
 		// 必须在 Check() 之前：版本号打印不需要清洗配置，否则用户只看
@@ -127,7 +130,7 @@ var rootCmd = &cobra.Command{
 			// 如果用户没传 --run，则打印帮助并退出
 			cmd.Help()
 		default:
-			runScan(ctx, cancel, conf)
+			runScan(ctx, cancel, conf, resolveScanSources(cmd, conf))
 		}
 	},
 }
@@ -144,8 +147,8 @@ func Execute() {
 
 func init() {
 	// 1. 扫描与连接设置
-	rootCmd.Flags().StringVarP(&conf.FilePath, "file", "f", scanner.DefaultFilePath, "包含 IP 段的文件路径：每行一个 CIDR/单 IP（IPv4 与 IPv6 可混排），或 JSON 数组格式；文件不存在时自动下载 Cloudflare 官方 IPv4 列表 (ips-v4) 到该路径（路径限制在工作目录内，非法/越界时回退默认值）")
-	rootCmd.Flags().StringVar(&conf.IPv6FilePath, "ipv6-file", "", "可选：IPv6 地址列表文件路径（每行 IPv6 CIDR/单 IP，或 JSON，IPv4/IPv6 可混排），与 -f 列表合并扫描；文件不存在时自动下载 Cloudflare IPv6 列表 (ips-v6)（路径限制在工作目录内，非法/越界时回退默认值）")
+	rootCmd.Flags().StringVarP(&conf.FilePath, "file", "f", scanner.DefaultFilePath, "IPv4 IP 列表文件路径：每行一个 CIDR/单 IP（IPv4 与 IPv6 可混排），或 JSON 数组格式；文件不存在或读取失败时自动下载 Cloudflare 官方 IPv4 列表 (ips-v4) 覆盖到该路径后重新读取。与 --ipv6-file 的组合：两者都指定→合并扫描；仅指定 -f→仅扫描 IPv4；两者都未指定→自动下载官方 IPv4+IPv6 列表合并扫描（路径限制在工作目录内，非法/越界时回退默认值）")
+	rootCmd.Flags().StringVar(&conf.IPv6FilePath, "ipv6-file", "", "IPv6 列表文件路径（每行 IPv6 CIDR/单 IP，或 JSON）：指定后仅扫描该 IPv6 列表（不再扫描 IPv4 默认列表）；文件不存在或读取失败时自动下载 Cloudflare 官方 IPv6 列表 (ips-v6) 覆盖到该路径后重新读取（路径限制在工作目录内，非法/越界时回退默认值）")
 	rootCmd.Flags().StringVarP(&conf.SniDomain, "domain", "d", scanner.DefaultSniDomain, `SNI 域名或测速下载链接
 	在你的服务器网站上创建一个 100MB 的文件，并使用该文件的 URL 作为测速链接，确保域名已接入 Cloudflare 并开启 CDN 代理。
 	生成命令: dd if=/dev/zero of=speedtest.zip bs=1M count=100。参数: -d 你的域名/speedtest.zip`)
@@ -173,7 +176,7 @@ func init() {
 	// 4. 其他
 	rootCmd.Flags().BoolVarP(&conf.ShowVer, "version", "v", false, "显示版本号")
 	rootCmd.Flags().StringVarP(&conf.WsConnect, "wsconnect", "w", "", "WS 路径, 如： /ws。指定且不传 -r 时，对已有结果文件执行 WS 可用性检测：可用/不可用 IP 输出日志，检测失败的 IP 写入黑名单文件（需 --blacklist-path）")
-	rootCmd.Flags().BoolVarP(&conf.ShouldRun, "run", "r", false, "正式开始运行扫描任务（IP 抽样 → 延迟筛选 → 下载测速 → 输出结果）")
+	rootCmd.Flags().BoolVarP(&conf.ShouldRun, "run", "r", false, "正式开始运行扫描任务（IP 抽样 → 连通性扫描 → 下载测速 → 输出结果）")
 
 	// 如果你想修改默认的帮助信息展示，可以在这里微调
 	rootCmd.Flags().SortFlags = false // 禁用按字母排序，改为按代码定义的顺序显示（更符合逻辑）

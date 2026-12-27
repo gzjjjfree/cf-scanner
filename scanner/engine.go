@@ -31,6 +31,14 @@ func scanNetwork(ip string) string {
 
 // scanIPWithSNI 对指定 IP 进行探测：sni 为已预解析的纯域名（不含端口），
 // 由调用方（RunScanPool）预解析一次，避免每 IP 重复 url.Parse。
+//
+// 结果三态（见 types.FinalResult）：
+//   - TCP 拨号或 TLS 握手失败：不连通（Connected=false），扫描阶段不保留；
+//   - 握手成功且延迟在阈值内：Connected=true 且 IsSuccess=true，
+//     进入深度测速；
+//   - 握手成功但延迟超标：Connected=true、IsSuccess=false，延迟字段照常
+//     填充——扫描阶段不保留，Connected 仅用于区分失败原因（不连通 vs
+//     延迟超标）。
 func scanIPWithSNI(ctx context.Context, ip string, sni string, timeout time.Duration, latency int64) types.FinalResult {
 	network := scanNetwork(ip)
 
@@ -44,8 +52,8 @@ func scanIPWithSNI(ctx context.Context, ip string, sni string, timeout time.Dura
 	// 拨号测试
 	conn, err := dialer.DialContext(ctx, network, net.JoinHostPort(ip, "443"))
 	if err != nil {
-		// 如果失败，返回 IP，但标记 IsSuccess 为 false
-		return types.FinalResult{IP: ip, IsSuccess: false}
+		// 不连通：返回 IP，Connected/IsSuccess 均为 false
+		return types.FinalResult{IP: ip}
 	}
 	defer conn.Close()
 
@@ -63,7 +71,8 @@ func scanIPWithSNI(ctx context.Context, ip string, sni string, timeout time.Dura
 	handshakeCtx, cancelHandshake := context.WithTimeout(ctx, timeout)
 	defer cancelHandshake()
 	if err := tlsConn.HandshakeContext(handshakeCtx); err != nil {
-		return types.FinalResult{IP: ip, IsSuccess: false}
+		// 握手失败视同不连通
+		return types.FinalResult{IP: ip}
 	}
 
 	// 计算延迟。RawLatency 存微秒：毫秒截断会把亚毫秒差异抹成同值，
@@ -71,17 +80,18 @@ func scanIPWithSNI(ctx context.Context, ip string, sni string, timeout time.Dura
 	duration := time.Since(start)
 	latencyUs := duration.Microseconds()
 
-	// 延迟超过 latency 不返回（latency 单位为 ms，换算成 µs 比较）
-	if latencyUs > latency*1000 {
-		return types.FinalResult{IP: ip, IsSuccess: false}
-	}
-
-	return types.FinalResult{
+	res := types.FinalResult{
 		IP:         ip,
 		Latency:    fmt.Sprintf("%.1fms", float64(latencyUs)/1000),
 		RawLatency: latencyUs, // 存入纯数字（微秒）
-		IsSuccess:  true,
+		Connected:  true,
 	}
+	// 延迟达标才标记 IsSuccess（latency 单位为 ms，换算成 µs 比较）：
+	// 扫描阶段只保留达标结果进入深度测速
+	if latencyUs <= latency*1000 {
+		res.IsSuccess = true
+	}
+	return res
 }
 
 // ErrFirstByteTimeout 看门狗因 firstByteTimeout 内未收到首字节而取消测速时返回的哨兵错误。

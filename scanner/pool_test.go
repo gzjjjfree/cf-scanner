@@ -3,6 +3,7 @@ package scanner
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -129,8 +130,35 @@ func TestCheckWSAvailability_ServerRejects(t *testing.T) {
 // RunScanPool / RunDeepTest 冒烟测试
 // ---------------------------------------------------------------------------
 
-// TestRunScanPool_FiltersUnreachableIPs 验证扫描池只保留通过 TCP+TLS 探测的 IP，
-// 并按延迟排序。127.0.0.2:443 无监听（拨号被拒）应被过滤。
+// startDelayedTLSOn443 在 127.0.0.1:443 启动延迟 delay 才完成握手的 TLS 监听，
+// 用于确定性构造"连通但延迟超标"场景（握手耗时必然 ≥ delay）。
+// 与 startTLSOn443 相同：非特权环境绑定失败时跳过用例。
+func startDelayedTLSOn443(t *testing.T, delay time.Duration) {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:443")
+	if err != nil {
+		t.Skipf("无法绑定 127.0.0.1:443（需要特权），跳过该用例: %v", err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return // 监听器已关闭
+			}
+			go func() {
+				time.Sleep(delay) // 延迟握手，使测得延迟超过阈值
+				tlsConn := tls.Server(conn, &tls.Config{Certificates: []tls.Certificate{testTLSCert}})
+				_ = tlsConn.Handshake()
+				tlsConn.Close()
+			}()
+		}
+	}()
+}
+
+// TestRunScanPool_FiltersUnreachableIPs 验证扫描池只保留通过 TCP+TLS 探测
+// 且延迟达标的 IP，并按延迟排序。127.0.0.2:443 无监听（拨号被拒）应被过滤。
+// 握手成功但延迟超标的 IP 同样被过滤（见 TestRunScanPool_FiltersLatencyExceededIPs）。
 // 需要绑定 127.0.0.1:443，非特权环境自动跳过。
 func TestRunScanPool_FiltersUnreachableIPs(t *testing.T) {
 	startTLSOn443(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -148,6 +176,26 @@ func TestRunScanPool_FiltersUnreachableIPs(t *testing.T) {
 	}
 	if !results[0].IsSuccess {
 		t.Fatal("保留的结果应为成功项")
+	}
+}
+
+// TestRunScanPool_FiltersLatencyExceededIPs 验证延迟过滤仍然生效：
+// 握手成功但延迟超标的 IP（IsSuccess=false）不进入结果，不交给深度测速。
+// 服务器延迟 50ms 完成握手，MaxLatency=1ms 确保延迟必然超标
+// （RunScanPool 仅兜底 <=0 与溢出值）。
+// 需要绑定 127.0.0.1:443，非特权环境自动跳过。
+func TestRunScanPool_FiltersLatencyExceededIPs(t *testing.T) {
+	startDelayedTLSOn443(t, 50*time.Millisecond)
+
+	l := &testLogger{}
+	results, err := RunScanPool(context.Background(),
+		ScanConfig{NThreads: 2, SniDomain: "example.com", MaxLatency: 1, ScanTimeout: 5},
+		[][]string{{"127.0.0.1"}}, 1, l)
+	if err != nil {
+		t.Fatalf("合法域名不应返回错误: %v", err)
+	}
+	if len(results) != 0 {
+		t.Fatalf("延迟超标的 IP 不应保留, got %+v", results)
 	}
 }
 
@@ -205,9 +253,9 @@ func TestRunScanPool_ZeroThreadsFallsBackToDefault(t *testing.T) {
 
 // L2 回归保护：RunScanPool 是导出 API，直接调用方传极大 MaxLatency（未经
 // Check() 钳制 ≤2000）时，scanIPWithSNI 的 latency*1000 溢出为负数，所有
-// IP 都被判为"延迟超标"（静默空结果）。兜底钳制到最大不溢出值。
-// 告警断言不依赖服务器（不可达 IP 也会触发钳制告警）；过滤行为断言需要
-// 绑定 127.0.0.1:443，非特权环境自动跳过。
+// IP 都被判为"延迟超标"（IsSuccess 全为 false）。兜底钳制到最大不溢出值。
+// 告警断言不依赖服务器（不可达 IP 也会触发钳制告警）；IsSuccess 标记断言
+// 需要绑定 127.0.0.1:443，非特权环境自动跳过。
 func TestRunScanPool_MaxLatencyOverflowClamped(t *testing.T) {
 	// 无条件部分：钳制告警与 IP 是否可达无关
 	l := &testLogger{}
@@ -220,7 +268,7 @@ func TestRunScanPool_MaxLatencyOverflowClamped(t *testing.T) {
 		t.Fatalf("应通过 logger 输出钳制告警, got: %v", l.msgs)
 	}
 
-	// 特权部分：钳制后可达 IP 应通过延迟过滤
+	// 特权部分：钳制后可达 IP 应标记 IsSuccess=true
 	//（旧实现 latency*1000 溢出为负，所有 IP 被判超标）
 	startTLSOn443(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
@@ -234,14 +282,17 @@ func TestRunScanPool_MaxLatencyOverflowClamped(t *testing.T) {
 		t.Fatalf("合法域名不应返回错误: %v", err)
 	}
 	if len(results) != 1 || results[0].IP != "127.0.0.1" {
-		t.Fatalf("钳制后可达 IP 应通过延迟过滤, got %+v", results)
+		t.Fatalf("钳制后可达 IP 应保留, got %+v", results)
+	}
+	if !results[0].IsSuccess {
+		t.Fatal("钳制后延迟达标项应标记 IsSuccess=true")
 	}
 }
 
 // L2 回归保护：直接调用方传 MaxLatency <= 0（未经 Check() 钳制）时，
 // latencyUs > latency*1000 恒真，所有 IP 都被判为"延迟超标"。兜底为
-// Check() 的默认值 200 并告警。告警断言不依赖服务器；过滤行为断言需要
-// 绑定 127.0.0.1:443，非特权环境自动跳过。
+// Check() 的默认值 200 并告警。告警断言不依赖服务器；IsSuccess 标记断言
+// 需要绑定 127.0.0.1:443，非特权环境自动跳过。
 func TestRunScanPool_NonPositiveMaxLatencyFallsBackToDefault(t *testing.T) {
 	// 无条件部分：兜底告警与 IP 是否可达无关
 	l := &testLogger{}
@@ -254,7 +305,7 @@ func TestRunScanPool_NonPositiveMaxLatencyFallsBackToDefault(t *testing.T) {
 		t.Fatalf("应通过 logger 输出兜底告警, got: %v", l.msgs)
 	}
 
-	// 特权部分：兜底后可达 IP 应通过延迟过滤
+	// 特权部分：兜底后可达 IP 应标记 IsSuccess=true
 	startTLSOn443(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	}))
@@ -267,7 +318,10 @@ func TestRunScanPool_NonPositiveMaxLatencyFallsBackToDefault(t *testing.T) {
 		t.Fatalf("合法域名不应返回错误: %v", err)
 	}
 	if len(results) != 1 || results[0].IP != "127.0.0.1" {
-		t.Fatalf("兜底后可达 IP 应通过延迟过滤, got %+v", results)
+		t.Fatalf("兜底后可达 IP 应保留, got %+v", results)
+	}
+	if !results[0].IsSuccess {
+		t.Fatal("兜底后延迟达标项应标记 IsSuccess=true")
 	}
 }
 
@@ -397,6 +451,31 @@ func TestRunDeepTest_KeepsFastestCandidates(t *testing.T) {
 	}
 	if out[0].Latency != "1ms" {
 		t.Fatalf("Latency = %q, 应携带第一阶段的延迟", out[0].Latency)
+	}
+}
+
+// TestRunDeepTest_TestsAllCandidates 验证深度测速不再截断候选：扫描阶段
+// 保留的全部达标 IP 都进入测速（旧实现只测延迟最优的前 outCount*3 个）。
+// 5 个不可达候选、outCount=1：全部 5 个都应被测速（各输出一条"下载测速
+// 异常"日志），且不产生结果。
+func TestRunDeepTest_TestsAllCandidates(t *testing.T) {
+	l := &testLogger{}
+	var candidates []types.FinalResult
+	for i := range 5 {
+		candidates = append(candidates, types.FinalResult{
+			IP:         fmt.Sprintf("192.0.2.%d", i+1),
+			Latency:    "1ms",
+			RawLatency: int64(i + 1),
+			Connected:  true,
+		})
+	}
+	out := RunDeepTest(context.Background(),
+		ScanConfig{SniDomain: "example.com", MinSpeed: 5, SpeedTimeout: 1}, 1, candidates, l)
+	if len(out) != 0 {
+		t.Fatalf("不可达 IP 不应产生结果, got %+v", out)
+	}
+	if n := l.count("下载测速异常"); n != 5 {
+		t.Fatalf("全部 5 个候选都应被测速（旧实现只测前 outCount*3=3 个）, 实际异常日志数 = %d, 日志: %v", n, l.msgs)
 	}
 }
 

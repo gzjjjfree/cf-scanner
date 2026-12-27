@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/gzjjjfree/cf-scanner/scanner"
+	"github.com/spf13/cobra"
 )
 
 // TestRootCmdVersionFlag 冒烟测试 --version 分支：
@@ -124,7 +125,7 @@ func TestRunScanExitsWithoutDeadlock(t *testing.T) {
 
 	done := make(chan struct{})
 	go func() {
-		runScan(ctx, cancel, conf)
+		runScan(ctx, cancel, conf, scanSourcePlan{scanV4: true, v4Path: ipFile})
 		close(done)
 	}()
 	select {
@@ -240,7 +241,7 @@ func TestRunScanInterruptedByCtxSignal(t *testing.T) {
 
 	done := make(chan struct{})
 	go func() {
-		runScan(ctx, cancel, conf)
+		runScan(ctx, cancel, conf, scanSourcePlan{scanV4: true, v4Path: ipFile})
 		close(done)
 	}()
 
@@ -297,5 +298,87 @@ func TestRootCmdFlagDefaults(t *testing.T) {
 		if f.DefValue != def {
 			t.Errorf("--%s 默认值 = %q, want %q", name, f.DefValue, def)
 		}
+	}
+}
+
+// newFlagCmd 构造一个带 -f/--file 与 --ipv6-file flag（默认值与 rootCmd
+// 一致）的临时命令并解析给定参数，供 resolveScanSources 测试使用：
+// resolveScanSources 依赖 cmd.Flags().Changed("file") 判定 -f 是否显式
+// 指定，必须经过真实的 flag 解析才能反映 Changed 状态。
+func newFlagCmd(t *testing.T, args ...string) *cobra.Command {
+	t.Helper()
+	c := &cobra.Command{}
+	var filePath, ipv6FilePath string
+	c.Flags().StringVarP(&filePath, "file", "f", scanner.DefaultFilePath, "")
+	c.Flags().StringVar(&ipv6FilePath, "ipv6-file", "", "")
+	if err := c.ParseFlags(args); err != nil {
+		t.Fatalf("ParseFlags(%v): %v", args, err)
+	}
+	return c
+}
+
+// TestResolveScanSources 覆盖 -f/--ipv6-file 的三种组合场景：
+//  1. 两者都指定 → 双来源，各用指定路径；
+//  2. 仅指定一个 → 单来源，另一协议不扫描；
+//  3. 两者都未指定 → 双来源，回退官方默认路径（ip.txt / ips-v6.txt）。
+func TestResolveScanSources(t *testing.T) {
+	tests := []struct {
+		name       string
+		args       []string
+		conf       scanner.ScanConfig
+		wantScanV4 bool
+		wantV4Path string
+		wantScanV6 bool
+		wantV6Path string
+	}{
+		{
+			name:       "两者都指定：合并扫描",
+			args:       []string{"-f", "v4.txt", "--ipv6-file", "v6.txt"},
+			conf:       scanner.ScanConfig{FilePath: "v4.txt", IPv6FilePath: "v6.txt"},
+			wantScanV4: true, wantV4Path: "v4.txt",
+			wantScanV6: true, wantV6Path: "v6.txt",
+		},
+		{
+			name:       "仅指定 -f：只扫描 IPv4",
+			args:       []string{"-f", "v4.txt"},
+			conf:       scanner.ScanConfig{FilePath: "v4.txt"},
+			wantScanV4: true, wantV4Path: "v4.txt",
+			wantScanV6: false, wantV6Path: "",
+		},
+		{
+			// v4Path 仍从 conf.FilePath 填充（默认 ip.txt），但 scanV4=false
+			// 使其不被使用——仅 IPv6 来源生效，默认 ip.txt 不参与扫描
+			name:       "仅指定 --ipv6-file：只扫描 IPv6，不扫描默认 ip.txt",
+			args:       []string{"--ipv6-file", "v6.txt"},
+			conf:       scanner.ScanConfig{FilePath: scanner.DefaultFilePath, IPv6FilePath: "v6.txt"},
+			wantScanV4: false, wantV4Path: scanner.DefaultFilePath,
+			wantScanV6: true, wantV6Path: "v6.txt",
+		},
+		{
+			name:       "两者都未指定：自动下载官方双列表合并扫描",
+			args:       nil,
+			conf:       scanner.ScanConfig{FilePath: scanner.DefaultFilePath},
+			wantScanV4: true, wantV4Path: scanner.DefaultFilePath,
+			wantScanV6: true, wantV6Path: scanner.DefaultIPv6FilePath,
+		},
+		{
+			name:       "显式传 -f 默认值仍算显式指定：只扫描 IPv4",
+			args:       []string{"-f", "ip.txt"},
+			conf:       scanner.ScanConfig{FilePath: "ip.txt"},
+			wantScanV4: true, wantV4Path: "ip.txt",
+			wantScanV6: false, wantV6Path: "",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			plan := resolveScanSources(newFlagCmd(t, tc.args...), tc.conf)
+			if plan.scanV4 != tc.wantScanV4 || plan.v4Path != tc.wantV4Path {
+				t.Errorf("IPv4 来源 = (%v, %q), want (%v, %q)", plan.scanV4, plan.v4Path, tc.wantScanV4, tc.wantV4Path)
+			}
+			if plan.scanV6 != tc.wantScanV6 || plan.v6Path != tc.wantV6Path {
+				t.Errorf("IPv6 来源 = (%v, %q), want (%v, %q)", plan.scanV6, plan.v6Path, tc.wantScanV6, tc.wantV6Path)
+			}
+		})
 	}
 }
