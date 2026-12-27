@@ -5,6 +5,18 @@ on:
     tags:
       - "v*"
   workflow_dispatch:
+    inputs:
+      target:
+        description: "选择要构建的目标系统（all = 全部构建）"
+        type: choice
+        required: true
+        default: all
+        options:
+          - all
+          - windows
+          - linux
+          - android
+          - darwin
 
 permissions:
   contents: write
@@ -24,8 +36,9 @@ jobs:
         run: go test -race ./...
 
   # --- 任务 1: 构建 命令行 (CLI) 版本 ---
+  # workflow_dispatch 时按 inputs.target 单独构建指定系统；tag 触发时构建全部。
   build-cli:
-    name: Build CLI
+    name: Build CLI (${{ matrix.goos }}/${{ matrix.goarch }})
     runs-on: ubuntu-latest
     strategy:
       matrix:
@@ -35,17 +48,33 @@ jobs:
           - { goos: android, goarch: arm64, ext: "" }
           - { goos: darwin, goarch: arm64, ext: "" }
     steps:
+      # 判断当前矩阵项是否命中所选目标：tag 触发或 target=all 时全部构建
+      - name: Check target
+        id: target
+        run: |
+          if [ "${{ github.event_name }}" != "workflow_dispatch" ] \
+             || [ "${{ inputs.target }}" = "all" ] \
+             || [ "${{ inputs.target }}" = "${{ matrix.goos }}" ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          fi
       - uses: actions/checkout@v4
+        if: steps.target.outputs.run == 'true'
       - uses: actions/setup-go@v5
+        if: steps.target.outputs.run == 'true'
         with: { go-version: "1.25.5", cache: true }
       - name: Build
+        if: steps.target.outputs.run == 'true'
         run: |
-          TAG_NAME=${GITHUB_REF#refs/tags/}
+          # tag 触发时 ref_name 为标签名；workflow_dispatch 时为分支名
+          TAG_NAME=${GITHUB_REF_NAME}
           OUTPUT_NAME="cf-scanner-cli-${{ matrix.goos }}-${{ matrix.goarch }}${{ matrix.ext }}"
           GOOS=${{ matrix.goos }} GOARCH=${{ matrix.goarch }} \
           go build -ldflags "-s -w -X 'github.com/gzjjjfree/cf-scanner/cmd.Version=${TAG_NAME}'" \
           -o release/$OUTPUT_NAME .
       - uses: actions/upload-artifact@v4
+        if: steps.target.outputs.run == 'true'
         with:
           name: cf-scanner-cli-${{ matrix.goos }}-${{ matrix.goarch }}
           path: release/*
